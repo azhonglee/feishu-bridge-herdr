@@ -84,12 +84,12 @@ test("a very long answer keeps its start and end and stays under the size limit"
 
 test("a markdown answer keeps its markdown but not Feishu tags outside code", () => {
   const text = "用 `Vec<T>` 存，<at id=all></at> 不要 @ 所有人\n```go\nif a < b {}\n```\n结束";
-  assert.equal(markdownReply(text), "用 `Vec<T>` 存，&lt;at id=all>&lt;/at> 不要 @ 所有人\n```go\nif a < b {}\n```\n结束");
+  assert.equal(markdownReply(text, "pi"), "用 `Vec<T>` 存，&lt;at id=all>&lt;/at> 不要 @ 所有人\n```go\nif a < b {}\n```\n结束");
 });
 
 test("a long markdown answer is cut between lines and its code blocks stay closed", () => {
   const code = Array.from({ length: 1500 }, (_, i) => `line ${i} ${"x".repeat(40)}`);
-  const out = markdownReply(["开头", "```text", ...code, "```", "结尾"].join("\n"));
+  const out = markdownReply(["开头", "```text", ...code, "```", "结尾"].join("\n"), "pi");
   assert.ok(Buffer.byteLength(out) <= MAX_REPLY_BYTES + 200);
   const lines = out.split("\n");
   const cut = lines.findIndex((l) => /…（中间省略 \d+ 行，完整内容在 pi 的会话记录里）…/.test(l));

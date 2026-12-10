@@ -344,3 +344,24 @@ test("restart moves the topic card of a reminder-opened topic to the new address
   const fresh = model.persisted.terminals["devbox/t50"];
   assert.deepEqual([fresh.title, fresh.detail, fresh.root_card], ["修复登录", "codex", true]);
 });
+
+test("codex and agy done cards carry the answer from their own session records", async () => {
+  const { executor, lark, hc, calls } = setup();
+  const cards = [];
+  lark.replyCard = async (messageId, card) => { cards.push(card); return `om_c${cards.length}`; };
+  const at = Date.parse("2026-12-08T19:08:13.816Z");
+  const done = JSON.stringify({ timestamp: "2026-12-08T19:08:13.811Z", type: "event_msg", payload: { type: "task_complete", last_agent_message: "codex 的回复" } });
+  hc.get = async () => ({ cwd: "/w/app", labels: { "herdr.agy_conversation": "0f1e2d3c-4b5a-4968-8778-a6b5c4d3e2f1" } });
+  hc.exec = async (machine, argv) => {
+    calls.push(["exec", machine, argv[0]]);
+    return argv[0] === "sh" ? `\x1e./rollout-a.jsonl\n${done}\n` : "{}";
+  };
+  const panelOf = (card) => card.body.elements.find((e) => e.tag === "collapsible_panel");
+  await executor.perform({ type: "notify", address: "devbox/t1s", status: { state: "done", app: "codex" }, statusMs: at });
+  assert.equal(panelOf(cards[0]).elements[0].content, "codex 的回复");
+  // agy's record has nothing usable here, so its card falls back to the terminal
+  hc.text = ["  结论：配置还没发布到测试集群", "─".repeat(80), "> input", "─".repeat(80)].join("\n");
+  await executor.perform({ type: "notify", address: "devbox/t1s", status: { state: "done", app: "antigravity", msg: "结论：配置还没发布到测试集群" }, statusMs: at + 1 });
+  assert.match(panelOf(cards[1]).elements[0].content, /^```text\n结论：配置还没发布到测试集群\n```$/);
+  assert.deepEqual(calls.filter((c) => c[0] === "exec"), [["exec", "devbox", "sh"], ["exec", "devbox", "python3"]]);
+});
