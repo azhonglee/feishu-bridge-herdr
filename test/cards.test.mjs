@@ -1,0 +1,157 @@
+// test/cards.test.mjs
+import test from "node:test";
+import { MAX_REPLY_BYTES } from "../lib/reply.mjs";
+import assert from "node:assert/strict";
+import {
+  ENTER_KEYS, KEY_BUTTONS, REPLY_INPUT, collapsedCard, escapeMd, rootCard, screenBlock, statusCard,
+} from "../lib/cards.mjs";
+
+function findAll(node, pred, out = []) {
+  if (Array.isArray(node)) node.forEach((n) => findAll(n, pred, out));
+  else if (node && typeof node === "object") {
+    if (pred(node)) out.push(node);
+    Object.values(node).forEach((v) => findAll(v, pred, out));
+  }
+  return out;
+}
+const byTag = (tag) => (n) => n.tag === tag;
+const blocked = { state: "blocked", app: "claude", msg: "要继续吗？", kind: "question" };
+
+test("escapeMd turns markdown characters into entities", () => {
+  assert.equal(escapeMd("a*b_<c>[d](e)#`|~&\\"), "a&#42;b&#95;&#60;c&#62;&#91;d&#93;&#40;e&#41;&#35;&#96;&#124;&#126;&#38;&#92;");
+  assert.equal(escapeMd(null), "");
+});
+
+test("screenBlock wraps text in a code block and defuses fences", () => {
+  assert.equal(screenBlock("x\n```y"), "```text\nx\nʼʼʼy\n```");
+});
+
+
+test("blocked card: orange, kind tag, open screen, 7 key buttons and a reply form", () => {
+  const c = statusCard({ address: "devbox/t1s", title: "myapp / fix", status: blocked, screen: "line 1\nline 2" });
+  assert.equal(c.schema, "2.0");
+  assert.equal(c.header.template, "orange");
+  assert.equal(c.header.title.content, "需要你处理");
+  assert.equal(c.header.subtitle.content, "myapp / fix");
+  assert.equal(c.config.summary.content, "需要你处理 · myapp / fix");
+  assert.equal(c.header.text_tag_list[0].text.content, "在提问");
+  assert.equal(c.body.elements[0].content, "**要继续吗？**");
+
+  const panel = findAll(c, byTag("collapsible_panel"));
+  assert.equal(panel.length, 1);
+  assert.equal(panel[0].expanded, true);
+  assert.equal(findAll(panel, byTag("markdown"))[0].content, "```text\nline 1\nline 2\n```");
+
+  const keyButtons = findAll(c, (n) => n.tag === "button" && n.behaviors);
+  assert.deepEqual(keyButtons.map((b) => b.behaviors[0].value), KEY_BUTTONS.map((b) =>
+    ENTER_KEYS.has(b.key) ? { op: "key", key: b.key, enter: true } : { op: "key", key: b.key }));
+  assert.deepEqual(keyButtons.map((b) => b.text.content), ["1", "2", "3", "y ⏎", "n ⏎", "回车", "Esc"]);
+  assert.equal(keyButtons[0].type, "primary_filled");
+
+  const form = findAll(c, byTag("form"));
+  assert.equal(form.length, 1);
+  assert.equal(findAll(form, byTag("input"))[0].name, REPLY_INPUT);
+  const submit = findAll(form, byTag("button"))[0];
+  assert.equal(submit.form_action_type, "submit");
+  assert.equal(submit.behaviors, undefined);
+});
+
+test("done card: green, no key buttons, primary send button, closed screen", () => {
+  const c = statusCard({ address: "t1d", title: "herdr-app / 2", status: { state: "done", app: "claude", msg: "ok", kind: null }, screen: "x" });
+  assert.equal(c.header.template, "green");
+  assert.equal(c.header.text_tag_list, undefined);
+  assert.equal(findAll(c, byTag("column_set")).length, 0);
+  assert.equal(findAll(c, byTag("collapsible_panel"))[0].expanded, false);
+  assert.equal(findAll(c, byTag("form")).map((f) => findAll(f, byTag("button"))[0].type)[0], "primary_filled");
+});
+
+test("error card is red; an empty screen has no panel; the message is escaped", () => {
+  const c = statusCard({ address: "t1", title: "x", status: { state: "error", app: "a", msg: "bad *thing*", kind: null }, screen: "" });
+  assert.equal(c.header.template, "red");
+  assert.equal(findAll(c, byTag("collapsible_panel")).length, 0);
+  assert.equal(c.body.elements[0].content, "**bad &#42;thing&#42;**");
+});
+
+test("an empty message falls back to the state label", () => {
+  const c = statusCard({ address: "t1", title: "x", status: { state: "done", app: "a", msg: "", kind: null }, screen: "" });
+  assert.equal(c.body.elements[0].content, "**完成了**");
+});
+
+test("collapsed card is grey with a label and no controls", () => {
+  const c = collapsedCard({ address: "t1", title: "x", state: "blocked", msg: "q", label: "已继续" });
+  assert.equal(c.header.template, "grey");
+  assert.equal(c.header.title.content, "需要你处理");
+  assert.equal(c.header.subtitle.content, "x");
+  assert.equal(c.config.summary.content, "已继续 · x");
+  assert.equal(c.header.text_tag_list[0].text.content, "已继续");
+  assert.equal(findAll(c, (n) => n.tag === "button" || n.tag === "form" || n.tag === "input").length, 0);
+});
+
+test("root card is blue: what the agent does, then the agent, its place and its address", () => {
+  const c = rootCard({ address: "devbox/t21", title: "修复登录页的 bug", detail: "antigravity · myapp / 9" });
+  assert.equal(c.header.template, "blue");
+  assert.equal(c.header.title.content, "修复登录页的 bug");
+  assert.equal(c.header.subtitle.content, "antigravity · myapp / 9 · devbox/t21");
+  assert.equal(c.config.summary.content, "修复登录页的 bug");
+  const local = rootCard({ address: "t7", title: "herdr-app / 2 · pi", detail: null });
+  assert.equal(local.header.subtitle.content, "本机 t7");
+});
+
+test("a full screen stays under the 30 KB patch limit", () => {
+  const screen = Array.from({ length: 15 }, () => "长".repeat(200)).join("\n");
+  const c = statusCard({ address: "devbox/t1s", title: "t".repeat(60), status: { ...blocked, msg: "m".repeat(500) }, screen });
+  assert.ok(Buffer.byteLength(JSON.stringify(c)) < 30 * 1024);
+});
+
+test("C1: a permission card has no form or input and no primary_filled button", () => {
+  const c = statusCard({ address: "t1", title: "x", status: { ...blocked, kind: "permission" }, screen: "" });
+  assert.equal(findAll(c, (n) => n.tag === "form" || n.tag === "input").length, 0);
+  const buttons = findAll(c, byTag("button"));
+  assert.equal(buttons.length, 7);
+  assert.ok(buttons.every((b) => b.type === "default"));
+  assert.deepEqual(buttons.map((b) => b.text.content), ["1", "2", "3", "y", "n", "回车", "Esc"]);
+  assert.ok(buttons.every((b) => b.behaviors[0].value.enter === undefined));
+});
+
+test("a question card keeps the form and a primary 1 button", () => {
+  const c = statusCard({ address: "t1", title: "x", status: blocked, screen: "" });
+  assert.equal(findAll(c, byTag("form")).length, 1);
+  assert.equal(findAll(c, (n) => n.tag === "button" && n.behaviors)[0].type, "primary_filled");
+});
+
+test("M7: the reply input is required", () => {
+  const c = statusCard({ address: "t1", title: "x", status: blocked, screen: "" });
+  assert.equal(findAll(c, byTag("input"))[0].required, true);
+});
+
+test("a done card with the agent's answer shows it in full, open", () => {
+  const reply = "结论：不是代码问题\n\n下一步\n要发布吗？";
+  const c = statusCard({ address: "devbox/t2g", title: "myapp · agy", status: { state: "done", app: "agy", msg: "结论：不是代码问题", kind: null }, screen: "x", reply: { text: reply, markdown: false } });
+  const panels = findAll(c, byTag("collapsible_panel"));
+  assert.equal(panels.length, 1);
+  assert.equal(panels[0].header.title.content, "回复全文");
+  assert.equal(panels[0].expanded, true);
+  assert.equal(panels[0].elements[0].content, screenBlock(reply));
+});
+
+test("an answer read from the agent's own record is shown as markdown, not as screen text", () => {
+  const reply = { text: "已更新：\n\n### 1. 文档\n- 新增 **A30**", markdown: true };
+  const c = statusCard({ address: "devbox/t2h", title: "myapp / 2", status: { state: "done", app: "pi", kind: null }, screen: "x", reply });
+  const panels = findAll(c, byTag("collapsible_panel"));
+  assert.equal(panels[0].header.title.content, "回复全文");
+  assert.equal(panels[0].elements[0].content, reply.text);
+  assert.equal(c.body.elements[0].content, "**完成了**");
+});
+
+test("markdown bold and code marks in the message are dropped instead of shown", () => {
+  const c = statusCard({ address: "t1", title: "x", status: { state: "done", app: "a", msg: "结论：**不是** `FEATURE_X` 的问题", kind: null }, screen: "" });
+  assert.equal(c.body.elements[0].content, "**结论：不是 FEATURE&#95;X 的问题**");
+  const folded = collapsedCard({ address: "t1", title: "x", state: "done", msg: "**粗体** `x`", label: "已结束" });
+  assert.equal(folded.body.elements[0].content, "粗体 x");
+});
+
+test("a card with the longest allowed answer stays under the 30 KB limit", () => {
+  const reply = "长".repeat(Math.floor(MAX_REPLY_BYTES / 3));
+  const c = statusCard({ address: "devbox/t1s", title: "t".repeat(60), status: { state: "done", app: "a", msg: "m".repeat(500), kind: null }, screen: "x", reply: { text: reply, markdown: false } });
+  assert.ok(Buffer.byteLength(JSON.stringify(c)) < 30 * 1024);
+});

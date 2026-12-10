@@ -1,0 +1,311 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import { ENDED_TTL_MS, applyEvent, createModel, launchTitle, pruneTopics, taskHead, topicTitle } from "../lib/policy.mjs";
+
+const fresh = () => createModel({ version: 1, chat_id: "oc_chat", terminals: {}, handled_message_ids: [] });
+const st = (address, state, msg = "", statusMs = 1, kind = null) => ({
+  kind: "status",
+  address,
+  status: state ? { state, app: "claude", msg, kind } : null,
+  statusMs,
+});
+const card = (message_id, state, msg, status_ms) => ({ message_id, state, msg, status_ms, resolved: false });
+
+const term = (address, state, statusMs = 1, extra = {}) => ({
+  address,
+  live: true,
+  status: state ? { state, app: "claude", msg: `${state} msg`, kind: null } : null,
+  statusMs,
+  where: null,
+  name: null,
+  ...extra,
+});
+const snap = (terminals, seq = 1) => ({ kind: "snapshot", seq, terminals });
+const topic = (extra = {}) => ({
+  root_message_id: "om_root", title: "claude", detail: null, app: "claude", notified_status_ms: 5, latest_card: null, ended: false, ...extra,
+});
+
+test("snapshot rebuilds live terminals; working, idle and done agents get no reminder", () => {
+  const m = fresh();
+  const actions = applyEvent(m, snap([
+    term("t1", "working"),
+    term("t2", "idle"),
+    term("t3", "done"),
+    { ...term("t4", null), live: false },
+  ]));
+  assert.deepEqual(actions, []);
+  assert.equal(m.live.get("t1").status.state, "working");
+  assert.equal(m.live.has("t4"), false);
+  assert.deepEqual(m.persisted.terminals, {});
+});
+
+test("snapshot backfills blocked and error agents that were never notified", () => {
+  const m = fresh();
+  const actions = applyEvent(m, snap([term("t1", "blocked", 5, { where: "myapp / fix" }), term("t2", "error", 6), term("t3", "done", 7)]));
+  assert.deepEqual(actions.map((a) => [a.type, a.address, a.statusMs]), [["notify", "t1", 5], ["notify", "t2", 6]]);
+  assert.equal(m.persisted.terminals.t1.title, "myapp / fix · claude");
+  assert.equal(m.persisted.terminals.t1.notified_status_ms, 5);
+  assert.equal(m.persisted.terminals.t3, undefined);
+});
+
+test("snapshot never re-sends a reminder that was already sent", () => {
+  const m = fresh();
+  m.persisted.terminals.t1 = topic({ latest_card: card("om_c", "blocked", "blocked msg", 5) });
+  assert.deepEqual(applyEvent(m, snap([term("t1", "blocked", 5)])), []);
+});
+
+test("snapshot skips backfill when the status has no time", () => {
+  const m = fresh();
+  assert.deepEqual(applyEvent(m, snap([term("t1", "blocked", null)])), []);
+});
+
+test("snapshot resolves cards the agent has moved past", () => {
+  const m = fresh();
+  m.persisted.terminals.t1 = topic({ latest_card: card("om_1", "blocked", "q", 5) });
+  m.persisted.terminals.t2 = topic({ latest_card: card("om_2", "done", "ok", 5) });
+  m.persisted.terminals.t3 = topic({ latest_card: card("om_3", "blocked", "q", 5) });
+  m.persisted.terminals.t4 = topic({ latest_card: card("om_4", "blocked", "q", 5) });
+  m.persisted.terminals.t5 = topic({ latest_card: { ...card("om_5", "blocked", "q", 5), resolved: true } });
+  const actions = applyEvent(m, snap([
+    term("t1", "working", 6),
+    term("t2", "idle", 6),
+    term("t3", null, null),
+    term("t4", "done", 6),
+    term("t5", "working", 6),
+  ]));
+  assert.deepEqual(actions, [
+    { type: "resolve", address: "t1", label: "已继续" },
+    { type: "resolve", address: "t2", label: "已查看" },
+    { type: "resolve", address: "t3", label: "agent 已退出" },
+    { type: "resolve", address: "t4", label: "已完成" },
+  ]);
+});
+
+test("a newer blocked status in a snapshot is backfilled instead of resolving the old card", () => {
+  const m = fresh();
+  m.persisted.terminals.t1 = topic({ latest_card: card("om_1", "blocked", "q", 5) });
+  assert.deepEqual(applyEvent(m, snap([term("t1", "blocked", 8)])).map((a) => a.type), ["notify"]);
+  assert.equal(m.persisted.terminals.t1.notified_status_ms, 8);
+});
+
+test("snapshot ends topics whose terminal finished and leaves absent ones alone", () => {
+  const m = fresh();
+  m.persisted.terminals.t1 = topic({ latest_card: card("om_1", "blocked", "q", 5) });
+  m.persisted.terminals.t2 = topic({ latest_card: card("om_2", "blocked", "q", 5) });
+  const actions = applyEvent(m, snap([{ ...term("t1", null), live: false }]), 1_000);
+  assert.deepEqual(actions, [{ type: "end", address: "t1" }]);
+  assert.equal(m.persisted.terminals.t1.ended, true);
+  assert.equal(m.persisted.terminals.t1.ended_at, 1_000);
+  assert.equal(m.persisted.terminals.t2.ended, false);
+});
+
+test("events at or below the latest snapshot's seq are ignored", () => {
+  const m = fresh();
+  applyEvent(m, snap([term("t1", "working", 1)], 10));
+  assert.deepEqual(applyEvent(m, { ...st("t1", "blocked", "q", 2), seq: 10 }), []);
+  assert.deepEqual(applyEvent(m, { kind: "ended", address: "t1", seq: 9 }), []);
+  assert.equal(m.live.has("t1"), true);
+  assert.equal(applyEvent(m, { ...st("t1", "blocked", "q", 3), seq: 11 })[0].type, "notify");
+});
+
+test("a snapshot is never dropped by seq, even when a core restart lowers it", () => {
+  const m = fresh();
+  applyEvent(m, snap([term("t1", "working", 1)], 500));
+  applyEvent(m, snap([term("t2", "working", 1)], 3));
+  assert.equal(m.snapshotSeq, 3);
+  assert.deepEqual([...m.live.keys()], ["t2"]);
+  assert.equal(applyEvent(m, { ...st("t2", "blocked", "q", 2), seq: 4 })[0].type, "notify");
+});
+
+test("ended records when the topic ended, even without a root message", () => {
+  const m = fresh();
+  applyEvent(m, st("t1", "done", "ok", 1));
+  m.persisted.terminals.t1.root_message_id = "om_root";
+  applyEvent(m, { kind: "ended", address: "t1" }, 2_000);
+  assert.equal(m.persisted.terminals.t1.ended_at, 2_000);
+  applyEvent(m, st("t2", "done", "ok", 1));
+  assert.deepEqual(applyEvent(m, { kind: "ended", address: "t2" }, 3_000), []);
+  assert.equal(m.persisted.terminals.t2.ended, true);
+  assert.equal(m.persisted.terminals.t2.ended_at, 3_000);
+});
+
+test("pruneTopics drops topics ended long ago and dates undated ones", () => {
+  const now = 10 * ENDED_TTL_MS;
+  const persisted = {
+    terminals: {
+      old: topic({ ended: true, ended_at: now - ENDED_TTL_MS - 1 }),
+      recent: topic({ ended: true, ended_at: now - 1_000 }),
+      undated: topic({ ended: true }),
+      open: topic(),
+    },
+  };
+  assert.equal(pruneTopics(persisted, now), 1);
+  assert.deepEqual(Object.keys(persisted.terminals), ["recent", "undated", "open"]);
+  assert.equal(persisted.terminals.undated.ended_at, now);
+  assert.equal(pruneTopics(persisted, now), 0);
+});
+
+test("entering blocked notifies once and opens a topic record", () => {
+  const m = fresh();
+  applyEvent(m, { kind: "meta", address: "devbox/t1s", where: "myapp / fix", name: null });
+  applyEvent(m, st("devbox/t1s", "working", "", 1));
+  const actions = applyEvent(m, st("devbox/t1s", "blocked", "继续吗？", 2, "question"));
+  assert.deepEqual(actions, [{
+    type: "notify",
+    address: "devbox/t1s",
+    status: { state: "blocked", app: "claude", msg: "继续吗？", kind: "question" },
+    statusMs: 2,
+  }]);
+  assert.deepEqual(m.persisted.terminals["devbox/t1s"], {
+    root_message_id: null, title: "myapp / fix · claude", detail: null, app: "claude", notified_status_ms: 2, latest_card: null, ended: false,
+  });
+  assert.deepEqual(applyEvent(m, st("devbox/t1s", "blocked", "继续吗？", 2, "question")), []);
+});
+
+test("a new message in the same state notifies again", () => {
+  const m = fresh();
+  applyEvent(m, st("t1", "blocked", "first", 1));
+  const actions = applyEvent(m, st("t1", "blocked", "second", 2));
+  assert.equal(actions.length, 1);
+  assert.equal(actions[0].type, "notify");
+  assert.equal(m.persisted.terminals.t1.notified_status_ms, 2);
+});
+
+test("the same state and message at a new time does not notify", () => {
+  const m = fresh();
+  applyEvent(m, st("t1", "blocked", "same", 1));
+  assert.deepEqual(applyEvent(m, st("t1", "blocked", "same", 3)), []);
+});
+
+test("error and done notify; working and idle alone do not", () => {
+  const m = fresh();
+  assert.deepEqual(applyEvent(m, st("t1", "working", "", 1)), []);
+  assert.equal(applyEvent(m, st("t1", "error", "boom", 2))[0].type, "notify");
+  applyEvent(m, st("t2", "working", "", 1));
+  assert.equal(applyEvent(m, st("t2", "done", "ok", 2))[0].type, "notify");
+  assert.deepEqual(applyEvent(m, st("t3", "idle", "", 1)), []);
+});
+
+test("leaving an alerted state resolves the latest unresolved card", () => {
+  const m = fresh();
+  applyEvent(m, st("t1", "blocked", "q", 1));
+  m.persisted.terminals.t1.latest_card = card("om_c", "blocked", "q", 1);
+  assert.deepEqual(applyEvent(m, st("t1", "working", "", 2)), [{ type: "resolve", address: "t1", label: "已继续" }]);
+
+  applyEvent(m, st("t1", "done", "ok", 3));
+  m.persisted.terminals.t1.latest_card = card("om_d", "done", "ok", 3);
+  assert.deepEqual(applyEvent(m, st("t1", "idle", "", 4)), [{ type: "resolve", address: "t1", label: "已查看" }]);
+
+  applyEvent(m, st("t1", "error", "x", 5));
+  m.persisted.terminals.t1.latest_card = card("om_e", "error", "x", 5);
+  assert.deepEqual(applyEvent(m, st("t1", null, "", null)), [{ type: "resolve", address: "t1", label: "agent 已退出" }]);
+});
+
+test("no resolve without an unresolved card", () => {
+  const m = fresh();
+  applyEvent(m, st("t1", "blocked", "q", 1));
+  assert.deepEqual(applyEvent(m, st("t1", "working", "", 2)), []);
+  applyEvent(m, st("t1", "blocked", "q2", 3));
+  m.persisted.terminals.t1.latest_card = { ...card("om_c", "blocked", "q2", 3), resolved: true };
+  assert.deepEqual(applyEvent(m, st("t1", "working", "", 4)), []);
+});
+
+test("ended closes a topic once", () => {
+  const m = fresh();
+  applyEvent(m, st("t1", "done", "ok", 1));
+  m.persisted.terminals.t1.root_message_id = "om_root";
+  assert.deepEqual(applyEvent(m, { kind: "ended", address: "t1" }), [{ type: "end", address: "t1" }]);
+  assert.equal(m.persisted.terminals.t1.ended, true);
+  assert.equal(m.live.has("t1"), false);
+  assert.deepEqual(applyEvent(m, { kind: "ended", address: "t1" }), []);
+});
+
+test("ended without a topic or root message does nothing", () => {
+  const m = fresh();
+  assert.deepEqual(applyEvent(m, { kind: "ended", address: "t9" }), []);
+  applyEvent(m, st("t1", "done", "ok", 1));
+  assert.deepEqual(applyEvent(m, { kind: "ended", address: "t1" }), []);
+});
+
+test("missed clears live terminals; null and ignore events do nothing", () => {
+  const m = fresh();
+  applyEvent(m, st("t1", "working", "", 1));
+  assert.deepEqual(applyEvent(m, { kind: "missed" }), []);
+  assert.equal(m.live.size, 0);
+  assert.deepEqual(applyEvent(m, null), []);
+  assert.deepEqual(applyEvent(m, { kind: "ignore" }), []);
+});
+
+test("a topic is called by its conversation's name when Herdr shows one", () => {
+  assert.deepEqual(topicTitle({ where: "myapp / 9 · 修复登录页的 bug", cwd: "/home/me/myapp" }, "antigravity"), {
+    title: "修复登录页的 bug", detail: "antigravity · myapp / 9",
+  });
+});
+
+test("a pane named after the agent's folder or the agent is not a name: place and agent instead", () => {
+  assert.deepEqual(topicTitle({ where: "myapp / 2 · me", cwd: "/data/home/me" }, "pi"), { title: "myapp / 2 · pi", detail: null });
+  assert.deepEqual(topicTitle({ where: "myapp / 3 · myapp", cwd: "/home/me", fgCwd: "/data/me/myapp/" }, "pi"), { title: "myapp / 3 · pi", detail: null });
+  assert.deepEqual(topicTitle({ where: "myapp / 4 · codex", cwd: "/x" }, "codex"), { title: "myapp / 4 · codex", detail: null });
+  assert.deepEqual(topicTitle({ where: "herdr-app / 2", cwd: "/x" }, "claude"), { title: "herdr-app / 2 · claude", detail: null });
+});
+
+test("without a place the terminal's name or just the agent", () => {
+  assert.deepEqual(topicTitle({ where: null, name: "probe" }, "claude"), { title: "probe · claude", detail: null });
+  assert.deepEqual(topicTitle({ where: null, name: null }, "claude"), { title: "claude", detail: null });
+  assert.deepEqual(topicTitle(null, ""), { title: "agent", detail: null });
+});
+
+test("an agent started from Feishu is called by the start of its task", () => {
+  assert.equal(taskHead("修 bug"), "修 bug");
+  assert.equal(
+    taskHead("看一下这个问题：\n用户反馈：\n登录页打不开   请求id：req-17f83f85"),
+    "看一下这个问题：用户反馈：登录页打不开 请求id：req-1…",
+  );
+  assert.deepEqual(launchTitle({ project: "myapp", agent: "agy", prompt: "看一下这个问题" }), { title: "看一下这个问题", detail: "agy · myapp" });
+  assert.deepEqual(launchTitle({ project: null, agent: "codex", prompt: "" }), { title: "codex", detail: "codex" });
+});
+
+const piTerm = (extra = {}) => term("devbox/t2h", "done", 5, { where: "myapp / 2 · me", cwd: "/data/home/me", ...extra });
+
+test("a snapshot renames topics whose name changed, and old records", () => {
+  const m = fresh();
+  m.persisted.terminals["devbox/t2h"] = topic({ title: "myapp / 2 · me", detail: undefined, app: undefined });
+  const actions = applyEvent(m, snap([piTerm({ status: { state: "done", app: "pi", msg: "", kind: null } })]));
+  assert.deepEqual(actions, [{ type: "retitle", address: "devbox/t2h" }]);
+  assert.deepEqual(
+    [m.persisted.terminals["devbox/t2h"].title, m.persisted.terminals["devbox/t2h"].detail, m.persisted.terminals["devbox/t2h"].app],
+    ["myapp / 2 · pi", null, "pi"],
+  );
+  assert.deepEqual(applyEvent(m, snap([piTerm({ status: { state: "done", app: "pi", msg: "", kind: null } })])), []);
+});
+
+test("a topic is renamed when Herdr's names for it change", () => {
+  const m = fresh();
+  m.persisted.terminals["devbox/t2h"] = topic({ title: "myapp / 2 · claude" });
+  applyEvent(m, snap([piTerm()]));
+  assert.deepEqual(applyEvent(m, { kind: "meta", address: "devbox/t2h", where: "myapp / 2 · 修复登录", name: null, cwd: null, fgCwd: null }), [
+    { type: "retitle", address: "devbox/t2h" },
+  ]);
+  assert.equal(m.persisted.terminals["devbox/t2h"].title, "修复登录");
+  assert.equal(m.persisted.terminals["devbox/t2h"].detail, "claude · myapp / 2");
+  assert.deepEqual(applyEvent(m, { kind: "meta", address: "devbox/t2h", where: "myapp / 2 · 修复登录", name: null }), []);
+  assert.deepEqual(applyEvent(m, { kind: "meta", address: "devbox/t9", where: "x / 1 · y", name: null }), []);
+});
+
+test("topics started from Feishu keep their task as name; old records get it once", () => {
+  const m = fresh();
+  const launch = { project: "myapp", agent: "agy", machine: "devbox", folder: "~/myapp", prompt: "看一下这个问题" };
+  m.persisted.terminals["devbox/t2g"] = topic({ title: "myapp · agy", detail: undefined, launch });
+  const actions = applyEvent(m, snap([term("devbox/t2g", "done", 5, { where: "myapp · agy / 1 · 别的", cwd: "/home/me/myapp" })]));
+  assert.deepEqual(actions, [{ type: "retitle", address: "devbox/t2g" }]);
+  assert.equal(m.persisted.terminals["devbox/t2g"].title, "看一下这个问题");
+  assert.equal(m.persisted.terminals["devbox/t2g"].detail, "agy · myapp");
+  assert.deepEqual(applyEvent(m, { kind: "meta", address: "devbox/t2g", where: "myapp · agy / 1 · 又一个", name: null }), []);
+});
+
+test("ended topics and agents of unknown type are not renamed", () => {
+  const m = fresh();
+  m.persisted.terminals.t1 = topic({ title: "old", ended: true });
+  m.persisted.terminals.t2 = topic({ title: "old", app: undefined });
+  assert.deepEqual(applyEvent(m, snap([term("t1", "working", 1, { where: "a / 1 · 名字" }), term("t2", null, 1, { where: "a / 1 · 名字" })])), []);
+});

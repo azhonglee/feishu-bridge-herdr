@@ -1,0 +1,7 @@
+{
+  "default": "myapp",
+  "projects": {
+    "myapp": { "machine": "devbox", "folder": "~/code/myapp" },
+    "notes": { "folder": "~/notes" }
+  }
+}
