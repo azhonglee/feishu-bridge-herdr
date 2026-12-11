@@ -166,6 +166,9 @@ test("the topic card shows the topic's folder, and for a reminder without a mess
   await executor.perform({ type: "notify", address: "devbox/t1s", status: { state: "done", app: "pi", msg: "", kind: null }, statusMs: at });
   const topic = model.persisted.terminals["devbox/t1s"];
   assert.equal(topic.latest_card.preview, "结论 登录页修好了");
+  // Only the card's own answer is saved, never the untruncated `raw`, and no screen beside it.
+  assert.deepEqual(topic.latest_card.reply, { text: "## 结论\n登录页**修好了**", markdown: true });
+  assert.equal(topic.latest_card.screen, null);
   const [id, root] = cards.at(-1);
   assert.equal(id, "om_root");
   assert.equal(root.header.template, "green");

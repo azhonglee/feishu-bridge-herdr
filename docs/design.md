@@ -149,7 +149,10 @@
       "detail": "codex · myapp",
       "app": "codex",
       "folder": "/home/me/code/myapp",
-      "latest_card": { "message_id": "om_x", "state": "blocked", "msg": "要继续吗？", "preview": null, "status_ms": 1796833040226, "resolved": false },
+      "latest_card": {
+        "message_id": "om_x", "state": "blocked", "msg": "要继续吗？", "preview": null, "status_ms": 1796833040226, "resolved": false,
+        "screen": "要继续吗？\n❯ 1. 是\n  2. 否", "reply": null
+      },
       "notified_status_ms": 1796833040226,
       "ended": false,
       "ended_at": null,
