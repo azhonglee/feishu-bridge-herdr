@@ -21,8 +21,9 @@ test("snapshot lines list terminals with their status", () => {
     seq: 9,
     terminals: [
       { address: "t1d", live: true, status: { state: "done", app: "antigravity", msg: "ok", kind: null },
-        statusMs: 5, where: "herdr-app / 2 · Fix", name: null, cwd: "/Users/me/herdr-app", fgCwd: "/Users/me/herdr-app/src" },
-      { address: "devbox/t2", live: false, status: null, statusMs: null, where: null, name: "x", cwd: null, fgCwd: null },
+        statusMs: 5, where: "herdr-app / 2 · Fix", name: null, cwd: "/Users/me/herdr-app", fgCwd: "/Users/me/herdr-app/src",
+        argv: null, createdMs: null },
+      { address: "devbox/t2", live: false, status: null, statusMs: null, where: null, name: "x", cwd: null, fgCwd: null, argv: null, createdMs: null },
     ],
   });
 });
@@ -48,11 +49,21 @@ test("a cleared status is null", () => {
 
 test("created and labels events update where and name", () => {
   assert.deepEqual(parseHcLine(ev("created", "t9", { address: "t9", name: "probe", labels: { where: "a / b" } })), {
-    kind: "meta", address: "t9", seq: 7, where: "a / b", name: "probe", cwd: null, fgCwd: null,
+    kind: "meta", address: "t9", seq: 7, where: "a / b", name: "probe", cwd: null, fgCwd: null, argv: null, createdMs: null,
   });
   assert.deepEqual(parseHcLine(ev("labels", "devbox/t1", { labels: { where: "myapp / 2" } })), {
     kind: "meta", address: "devbox/t1", seq: 7, where: "myapp / 2", name: null, cwd: null, fgCwd: null,
   });
+});
+
+test("created events and snapshots carry how the terminal was started and when", () => {
+  const record = { address: "devbox/t2p", state: "live", cwd: "/home/me/ma", argv: ["sh", "-c", "…", "sh", "agy"], created_ms: 1797005920370, labels: {} };
+  assert.deepEqual(parseHcLine(ev("created", "devbox/t2p", record)), {
+    kind: "meta", address: "devbox/t2p", seq: 7, where: null, name: null, cwd: "/home/me/ma", fgCwd: null,
+    argv: ["sh", "-c", "…", "sh", "agy"], createdMs: 1797005920370,
+  });
+  const [t] = parseHcLine(JSON.stringify({ seq: 3, terminals: [record] })).terminals;
+  assert.deepEqual([t.argv, t.createdMs], [["sh", "-c", "…", "sh", "agy"], 1797005920370]);
 });
 
 test("finished and removed both mean the terminal ended", () => {
@@ -72,7 +83,7 @@ test("a missed event that carries a fresh snapshot is a snapshot", () => {
   assert.deepEqual(parseHcLine(line), {
     kind: "snapshot",
     seq: 12,
-    terminals: [{ address: "t1", live: true, status: { state: "working", app: "pi", msg: "", kind: null }, statusMs: 3, where: null, name: "a", cwd: null, fgCwd: null }],
+    terminals: [{ address: "t1", live: true, status: { state: "working", app: "pi", msg: "", kind: null }, statusMs: 3, where: null, name: "a", cwd: null, fgCwd: null, argv: null, createdMs: null }],
   });
 });
 

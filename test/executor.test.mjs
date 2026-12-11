@@ -2,10 +2,12 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { createExecutor, idempotencyKey } from "../lib/executor.mjs";
-import { applyEvent, createModel } from "../lib/policy.mjs";
+import { LATE_LAUNCH_MS, applyEvent, createModel } from "../lib/policy.mjs";
 
 const blocked = { state: "blocked", app: "claude", msg: "继续吗？", kind: "question" };
 const done = { state: "done", app: "claude", msg: "好了", kind: null };
+
+const NOW = 1_000_000;
 
 function setup(topic) {
   const calls = [];
@@ -35,7 +37,7 @@ function setup(topic) {
     terminal: "devbox/t50",
     async openAgentSpace(spec) { calls.push(["openAgentSpace", spec]); return this.terminal; },
   };
-  const executor = createExecutor({ model, hc, lark, store, herdr, log: (m) => logs.push(m) });
+  const executor = createExecutor({ model, hc, lark, store, herdr, log: (m) => logs.push(m), now: () => NOW });
   return { executor, model, calls, logs, store, lark, hc, herdr };
 }
 
@@ -422,6 +424,81 @@ test("a failed restart is reported and the topic stays with the old terminal", a
   assert.deepEqual(calls, [["replyText", "om_msg", "重新启动 agy 失败：no window"]]);
   assert.ok(model.persisted.terminals["devbox/t1s"]);
   assert.equal(model.persisted.terminals["devbox/t50"], undefined);
+});
+
+// The window did not answer in time, but Herdr may still open the space.
+const lateError = (argv, folder) =>
+  Object.assign(new Error("the window did not answer"), { late: { machine: "devbox", folder, argv } });
+// The `created` event of the terminal Herdr opened late.
+const appeared = (address, argv, cwd) => ({ kind: "meta", address, seq: null, where: null, name: null, cwd, fgCwd: null, argv, createdMs: NOW + 500 });
+
+test("a spawn whose window answers too late says so, opens no topic, and waits for the agent", async () => {
+  const { executor, model, calls, herdr } = setup();
+  herdr.openAgentSpace = async () => { throw lateError(["codex", "--no-daemon", "修 bug"], "/home/me/code/myapp"); };
+  await executor.perform(spawn());
+  assert.deepEqual(calls, [["replyText", "om_cmd", "启动 codex 时 Herdr 窗口没有及时应答（the window did not answer），它可能还在打开；开出来后会在这里回复。"]]);
+  assert.equal(model.persisted.terminals["devbox/t50"], undefined);
+  assert.deepEqual(model.launches, [{
+    kind: "spawn", action: spawn(), machine: "devbox", folder: "/home/me/code/myapp",
+    argv: ["codex", "--no-daemon", "修 bug"], sinceMs: NOW, untilMs: NOW + LATE_LAUNCH_MS,
+  }]);
+});
+
+test("the late spawn's agent, once it appears, gets the command's topic and is confirmed", async () => {
+  const { executor, model, calls, herdr } = setup();
+  herdr.openAgentSpace = async () => { throw lateError(["codex", "--no-daemon", "修 bug"], "/home/me/code/myapp"); };
+  await executor.perform(spawn());
+  calls.length = 0;
+  for (const action of applyEvent(model, appeared("devbox/t2p", ["sh", "-c", "…", "sh", "codex", "--no-daemon", "修 bug"], "/home/me/code/myapp"), NOW + 1000)) {
+    await executor.perform(action);
+  }
+  assert.deepEqual(calls, [["replyText", "om_cmd", "已在 devbox:~/code/myapp 启动 codex（devbox/t2p），之后的提醒会发在这个话题里。"]]);
+  assert.deepEqual(model.persisted.terminals["devbox/t2p"], {
+    root_message_id: "om_cmd", root_card: false, title: "修 bug", detail: "codex · myapp", app: "codex",
+    notified_status_ms: null, latest_card: null, ended: false,
+    launch: { project: "myapp", agent: "codex", machine: "devbox", folder: "~/code/myapp", prompt: "修 bug" },
+  });
+  assert.deepEqual(model.launches, []);
+});
+
+test("a late spawn adopted from a snapshot while blocked is reminded once, in the command's topic", async () => {
+  const { executor, model, calls, herdr } = setup();
+  herdr.openAgentSpace = async () => { throw lateError(["codex", "--no-daemon", "修 bug"], "/home/me/code/myapp"); };
+  await executor.perform(spawn());
+  calls.length = 0;
+  const t = {
+    address: "devbox/t2p", live: true, status: blocked, statusMs: 7, where: null, name: null, cwd: "/home/me/code/myapp", fgCwd: null,
+    argv: ["sh", "-c", "…", "sh", "codex", "--no-daemon", "修 bug"], createdMs: NOW + 500,
+  };
+  const snapshot = (seq) => ({ kind: "snapshot", seq, terminals: [t, { address: "devbox/t1s", live: true, status: null, statusMs: null }] });
+  for (const action of applyEvent(model, snapshot(1), NOW + 1000)) await executor.perform(action);
+  assert.deepEqual(calls.map((c) => c.slice(0, 2)), [["replyText", "om_cmd"], ["readText", "devbox/t2p"], ["replyCard", "om_cmd"]]);
+  assert.equal(model.persisted.terminals["devbox/t2p"].notified_status_ms, 7);
+  assert.deepEqual(applyEvent(model, snapshot(2), NOW + 2000).filter((a) => a.type === "notify"), []);
+});
+
+test("a late restart keeps the old topic until its agent appears, then hands it over", async () => {
+  const latest_card = { message_id: "om_old", state: "error", msg: "崩了", status_ms: 5, resolved: false };
+  const { executor, model, calls, herdr } = setup({ root_message_id: "om_root", launch: LAUNCH, latest_card });
+  const argv = ["agy", "--dangerously-skip-permissions", "--prompt-interactive", "看一下这个问题\n\n重新看一下"];
+  herdr.openAgentSpace = async () => { throw lateError(argv, "/home/me/myapp"); };
+  await executor.perform(restart());
+  assert.deepEqual(calls, [["replyText", "om_msg", "重新启动 agy 时 Herdr 窗口没有及时应答（the window did not answer），它可能还在打开；开出来后会在这里回复。"]]);
+  assert.ok(model.persisted.terminals["devbox/t1s"]);
+  calls.length = 0;
+  for (const action of applyEvent(model, appeared("devbox/t50", ["sh", "-c", "…", "sh", ...argv], "/home/me/myapp"), NOW + 1000)) {
+    await executor.perform(action);
+  }
+  assert.deepEqual(calls, [
+    ["patchCard", "om_old", "已换成 devbox/t50"],
+    ["replyText", "om_msg", "已在 devbox:~/myapp 重新启动 agy（devbox/t50），之后的提醒接着发在这个话题里。"],
+  ]);
+  assert.equal(model.persisted.terminals["devbox/t1s"], undefined);
+  assert.deepEqual(model.persisted.terminals["devbox/t50"], {
+    root_message_id: "om_root", root_card: false, title: "myapp / fix", detail: "agy · myapp", app: "agy",
+    notified_status_ms: null, latest_card: null, ended: false,
+    launch: { ...LAUNCH, agent: "agy" },
+  });
 });
 
 test("a done card carries the agent's whole answer from the terminal; a blocked card does not", async () => {
