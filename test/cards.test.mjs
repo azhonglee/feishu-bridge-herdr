@@ -100,9 +100,8 @@ test("root card without a reminder yet: blue, running, the agent, its place and 
 });
 
 test("root card shows the latest reminder, the task, the folder and the time", () => {
-  const now = new Date(2026, 11, 11, 22, 0).getTime();
   const c = rootCard({
-    address: "sgbox/t2n", title: "ma / 3 · pi", detail: null, now,
+    address: "sgbox/t2n", title: "ma / 3 · pi", detail: null,
     latest: { state: "blocked", msg: "要运行 **rm** 吗？", status_ms: new Date(2026, 11, 11, 21, 34).getTime(), resolved: false },
     task: "排查登录\n然后修好", folder: "/home/me/code/ma",
   });
@@ -112,7 +111,7 @@ test("root card shows the latest reminder, the task, the folder and the time", (
     "**需要你处理** · 要运行 rm 吗？",
     "<font color='grey'>任务</font>　排查登录 然后修好",
     "<font color='grey'>目录</font>　sgbox &#126;/code/ma",
-    "<font color='grey'>提醒</font>　21:34",
+    "<font color='grey'>提醒</font>　12-11 21:34",
   ].join("\n"));
 });
 
@@ -124,18 +123,28 @@ test("root card: a done reminder without a message shows the answer's start; res
   const seen = rootCard({ address: "t7", title: "x", latest: { ...latest, resolved: true, label: "已继续" } });
   assert.equal(seen.header.template, "blue");
   assert.equal(seen.body.elements[0].content, "**已继续** · 上次完成了：改好了");
+  const finished = rootCard({ address: "t7", title: "x", latest: { ...latest, state: "blocked", resolved: true, label: "已完成", resolved_state: "done" } });
+  assert.equal(finished.header.template, "green");
+  const exited = rootCard({ address: "t7", title: "x", latest: { ...latest, resolved: true, label: "agent 已退出", resolved_state: null } });
+  assert.equal(exited.header.template, "grey");
+  assert.equal(exited.body.elements[0].content, "**agent 已退出** · 上次完成了：改好了");
   const ended = rootCard({ address: "t7", title: "x", latest, ended: true });
   assert.equal(ended.header.template, "grey");
   assert.equal(ended.body.elements[0].content, "**已结束** · 改好了");
 });
 
+test("root card leaves out a task that is only markdown marks or space", () => {
+  const c = rootCard({ address: "t7", title: "x", task: " ** \n `` " });
+  assert.equal(c.body.elements[0].content, "**运行中**");
+});
+
 test("oneLine, timeLabel and folderLabel", () => {
   assert.equal(oneLine("## 结论\n- **a** `b`\n\nc"), "结论 a b c");
   assert.equal(oneLine("一二三四五", 3), "一二三…");
-  const now = new Date(2026, 11, 11, 22, 0).getTime();
-  assert.equal(timeLabel(new Date(2026, 11, 11, 9, 5).getTime(), now), "09:05");
-  assert.equal(timeLabel(new Date(2026, 11, 10, 9, 5).getTime(), now), "12-10 09:05");
-  assert.equal(timeLabel(null, now), null);
+  assert.equal(timeLabel(new Date(2026, 11, 11, 9, 5).getTime()), "12-11 09:05");
+  assert.equal(timeLabel(new Date(2027, 0, 2, 23, 59).getTime()), "01-02 23:59");
+  assert.equal(timeLabel(null), null);
+  assert.equal(timeLabel(Number.NaN), null);
   assert.equal(folderLabel("t7", "/Users/me/x"), "本机 ~/x");
   assert.equal(folderLabel("box/t7", "/root"), "box ~");
   assert.equal(folderLabel("box/t7", "/srv/app"), "box /srv/app");

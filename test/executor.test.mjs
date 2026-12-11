@@ -2,7 +2,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { createExecutor, idempotencyKey } from "../lib/executor.mjs";
-import { createModel } from "../lib/policy.mjs";
+import { applyEvent, createModel } from "../lib/policy.mjs";
 
 const blocked = { state: "blocked", app: "claude", msg: "继续吗？", kind: "question" };
 const done = { state: "done", app: "claude", msg: "好了", kind: null };
@@ -120,16 +120,94 @@ test("the topic card is not changed when the topic starts with someone's command
   assert.deepEqual(calls, [["patchCard", "om_card", "已继续"]]);
 });
 
-test("the topic card shows the agent's folder and, for a reminder without a message, its answer", async () => {
+test("the topic card shows the topic's folder, and for a reminder without a message the agent's answer", async () => {
   const cards = [];
-  const { executor, model, lark } = setup({ root_message_id: "om_root" });
-  lark.patchCard = async (id, card) => { cards.push(card); };
-  model.live.set("devbox/t1s", { cwd: "/home/me/myapp", fgCwd: null });
-  await executor.perform({ type: "notify", address: "devbox/t1s", status: { state: "done", app: "x", msg: "", kind: null }, statusMs: 6 });
+  const { executor, model, lark, hc } = setup({ root_message_id: "om_root", folder: "/home/me/myapp" });
+  lark.patchCard = async (id, card) => { cards.push([id, card]); };
+  const at = Date.parse("2026-12-11T13:34:00.000Z");
+  hc.get = async () => ({ cwd: "/home/me/myapp" });
+  hc.exec = async () => "\x1es.jsonl\n" + JSON.stringify({
+    type: "message", timestamp: new Date(at).toISOString(),
+    message: { role: "assistant", content: [{ type: "text", text: "## 结论\n登录页**修好了**" }] },
+  }) + "\n";
+  await executor.perform({ type: "notify", address: "devbox/t1s", status: { state: "done", app: "pi", msg: "", kind: null }, statusMs: at });
   const topic = model.persisted.terminals["devbox/t1s"];
-  assert.equal(topic.folder, "/home/me/myapp");
-  assert.equal(topic.latest_card.preview, null); // "line" is not an answer: no status message to find it by
-  assert.match(cards.at(-1).body.elements[0].content, /^\*\*完成了\*\*\n.*目录<\/font>　devbox &#126;\/myapp/);
+  assert.equal(topic.latest_card.preview, "结论 登录页修好了");
+  const [id, root] = cards.at(-1);
+  assert.equal(id, "om_root");
+  assert.equal(root.header.template, "green");
+  assert.match(root.body.elements[0].content, /^\*\*完成了\*\* · 结论 登录页修好了\n.*目录<\/font>　devbox &#126;\/myapp/);
+});
+
+test("a reminder without a message or a readable answer has no preview", async () => {
+  const { executor, model } = setup({ root_message_id: "om_root" });
+  await executor.perform({ type: "notify", address: "devbox/t1s", status: { state: "done", app: "x", msg: "", kind: null }, statusMs: 6 });
+  assert.equal(model.persisted.terminals["devbox/t1s"].latest_card.preview, null);
+});
+
+test("an earlier card that cannot be changed does not stop the topic card", async () => {
+  const { executor, calls, lark, logs } = setup({
+    root_message_id: "om_root",
+    latest_card: { message_id: "om_gone", state: "blocked", msg: "q", status_ms: 4, resolved: false },
+  });
+  const patch = lark.patchCard;
+  lark.patchCard = async (id, card) => {
+    if (id === "om_gone") throw new Error("message deleted");
+    return patch.call(lark, id, card);
+  };
+  await executor.perform({ type: "notify", address: "devbox/t1s", status: done, statusMs: 6 });
+  assert.deepEqual(calls.at(-1), ["patchCard", "om_root", "myapp / fix"]);
+  assert.deepEqual(logs, ["earlier card of devbox/t1s not updated: message deleted"]);
+});
+
+test("a reminder card that cannot be collapsed still lets the topic card show the end", async () => {
+  const { executor, model, calls, lark, logs } = setup({
+    root_message_id: "om_root",
+    ended: true,
+    latest_card: { message_id: "om_gone", state: "blocked", msg: "q", status_ms: 4, resolved: false },
+  });
+  const patch = lark.patchCard;
+  lark.patchCard = async (id, card) => {
+    if (id === "om_gone") throw new Error("too old");
+    return patch.call(lark, id, card);
+  };
+  await executor.perform({ type: "end", address: "devbox/t1s" });
+  assert.deepEqual(calls.at(-1), ["patchCard", "om_root", "myapp / fix"]);
+  assert.equal(model.persisted.terminals["devbox/t1s"].latest_card.resolved, true);
+  assert.deepEqual(logs, ["card of devbox/t1s not updated: too old"]);
+});
+
+test("a topic card that cannot be changed is logged, not thrown", async () => {
+  const { executor, lark, logs } = setup({ root_message_id: "om_root" });
+  lark.patchCard = async () => { throw new Error("Feishu down"); };
+  await executor.perform({ type: "retitle", address: "devbox/t1s" });
+  assert.deepEqual(logs, ["topic card of devbox/t1s not updated: Feishu down"]);
+});
+
+test("resolve keeps what the agent does now, for the topic card's color", async () => {
+  const roots = [];
+  const { executor, model, lark } = setup({
+    root_message_id: "om_root",
+    latest_card: { message_id: "om_card", state: "blocked", msg: "q", status_ms: 5, resolved: false },
+  });
+  lark.patchCard = async (id, card) => { if (id === "om_root") roots.push(card.header.template); };
+  await executor.perform({ type: "resolve", address: "devbox/t1s", label: "agent 已退出", state: null });
+  assert.equal(model.persisted.terminals["devbox/t1s"].latest_card.resolved_state, null);
+  assert.deepEqual(roots, ["grey"]);
+});
+
+test("the folder the policy keeps is saved, and an ended topic's card still shows it", async () => {
+  const saved = [];
+  const { model, lark } = setup({ root_message_id: "om_root" });
+  const roots = [];
+  lark.patchCard = async (id, card) => { if (id === "om_root") roots.push(card.body.elements[0].content); };
+  // A store that keeps copies of what was saved, as state.json would.
+  const store = { async save(p) { saved.push(JSON.parse(JSON.stringify(p))); } };
+  const ex = createExecutor({ model, hc: {}, lark, store, herdr: {}, log: () => {} });
+  applyEvent(model, { kind: "meta", address: "devbox/t1s", where: null, name: null, cwd: "/home/me/myapp", fgCwd: null });
+  for (const action of applyEvent(model, { kind: "ended", address: "devbox/t1s", seq: null })) await ex.perform(action);
+  assert.equal(saved.at(-1).terminals["devbox/t1s"].folder, "/home/me/myapp");
+  assert.match(roots.at(-1), /^\*\*已结束\*\*\n.*目录<\/font>　devbox &#126;\/myapp/);
 });
 
 test("run sends keys or text and confirms in the thread", async () => {

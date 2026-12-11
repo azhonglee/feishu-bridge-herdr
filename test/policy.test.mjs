@@ -74,10 +74,10 @@ test("snapshot resolves cards the agent has moved past", () => {
     term("t5", "working", 6),
   ]));
   assert.deepEqual(actions, [
-    { type: "resolve", address: "t1", label: "已继续" },
-    { type: "resolve", address: "t2", label: "已查看" },
-    { type: "resolve", address: "t3", label: "agent 已退出" },
-    { type: "resolve", address: "t4", label: "已完成" },
+    { type: "resolve", address: "t1", label: "已继续", state: "working" },
+    { type: "resolve", address: "t2", label: "已查看", state: "idle" },
+    { type: "resolve", address: "t3", label: "agent 已退出", state: null },
+    { type: "resolve", address: "t4", label: "已完成", state: "done" },
   ]);
 });
 
@@ -190,15 +190,33 @@ test("leaving an alerted state resolves the latest unresolved card", () => {
   const m = fresh();
   applyEvent(m, st("t1", "blocked", "q", 1));
   m.persisted.terminals.t1.latest_card = card("om_c", "blocked", "q", 1);
-  assert.deepEqual(applyEvent(m, st("t1", "working", "", 2)), [{ type: "resolve", address: "t1", label: "已继续" }]);
+  assert.deepEqual(applyEvent(m, st("t1", "working", "", 2)), [{ type: "resolve", address: "t1", label: "已继续", state: "working" }]);
 
   applyEvent(m, st("t1", "done", "ok", 3));
   m.persisted.terminals.t1.latest_card = card("om_d", "done", "ok", 3);
-  assert.deepEqual(applyEvent(m, st("t1", "idle", "", 4)), [{ type: "resolve", address: "t1", label: "已查看" }]);
+  assert.deepEqual(applyEvent(m, st("t1", "idle", "", 4)), [{ type: "resolve", address: "t1", label: "已查看", state: "idle" }]);
 
   applyEvent(m, st("t1", "error", "x", 5));
   m.persisted.terminals.t1.latest_card = card("om_e", "error", "x", 5);
-  assert.deepEqual(applyEvent(m, st("t1", null, "", null)), [{ type: "resolve", address: "t1", label: "agent 已退出" }]);
+  assert.deepEqual(applyEvent(m, st("t1", null, "", null)), [{ type: "resolve", address: "t1", label: "agent 已退出", state: null }]);
+});
+
+test("a topic keeps its agent's folder: on opening, on a move, and from just before the terminal ends", () => {
+  const m = fresh();
+  applyEvent(m, { kind: "meta", address: "t1", where: null, name: null, cwd: "/home/me/app", fgCwd: null });
+  applyEvent(m, st("t1", "blocked", "q", 1));
+  assert.equal(m.persisted.terminals.t1.folder, "/home/me/app");
+  applyEvent(m, { kind: "meta", address: "t1", where: null, name: null, cwd: null, fgCwd: "/home/me/app/web" });
+  assert.equal(m.persisted.terminals.t1.folder, "/home/me/app/web");
+
+  const ended = fresh();
+  ended.persisted.terminals.t2 = topic();
+  applyEvent(ended, snap([term("t2", "working", 1, { cwd: "/srv/x", fgCwd: null })]));
+  assert.equal(ended.persisted.terminals.t2.folder, "/srv/x");
+  delete ended.persisted.terminals.t2.folder; // a topic saved before folders were kept
+  assert.deepEqual(applyEvent(ended, { kind: "ended", address: "t2", seq: null }), [{ type: "end", address: "t2" }]);
+  assert.equal(ended.persisted.terminals.t2.folder, "/srv/x");
+  assert.equal(ended.live.has("t2"), false);
 });
 
 test("no resolve without an unresolved card", () => {
