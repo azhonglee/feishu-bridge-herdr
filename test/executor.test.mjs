@@ -57,12 +57,12 @@ test("the first notify opens a topic, then replies with the status card", async 
   await executor.perform({ type: "notify", address: "devbox/t1s", status: blocked, statusMs: 5 });
   assert.deepEqual(calls, [
     ["readText", "devbox/t1s"],
-    ["sendCard", "oc_chat", "blue", "hb-root-oc_chat-devbox_t1s"],
+    ["sendCard", "oc_chat", "orange", "hb-root-oc_chat-devbox_t1s"],
     ["replyCard", "om_root1", "orange", "hb-st-devbox_t1s-5"],
   ]);
   const topic = model.persisted.terminals["devbox/t1s"];
   assert.equal(topic.root_message_id, "om_root1");
-  assert.deepEqual(topic.latest_card, { message_id: "om_card2", state: "blocked", msg: "继续吗？", status_ms: 5, resolved: false });
+  assert.deepEqual(topic.latest_card, { message_id: "om_card2", state: "blocked", msg: "继续吗？", preview: null, status_ms: 5, resolved: false });
   assert.ok(store.saves >= 2);
 });
 
@@ -76,6 +76,7 @@ test("a later notify reuses the topic and collapses the previous card", async ()
     ["readText", "devbox/t1s"],
     ["replyCard", "om_root", "green", "hb-st-devbox_t1s-6"],
     ["patchCard", "om_old", "已被新提醒取代"],
+    ["patchCard", "om_root", "myapp / fix"],
   ]);
 });
 
@@ -86,7 +87,7 @@ test("resolve collapses the latest card once", async () => {
   });
   await executor.perform({ type: "resolve", address: "devbox/t1s", label: "已继续" });
   await executor.perform({ type: "resolve", address: "devbox/t1s", label: "已继续" });
-  assert.deepEqual(calls, [["patchCard", "om_card", "已继续"]]);
+  assert.deepEqual(calls, [["patchCard", "om_card", "已继续"], ["patchCard", "om_root", "myapp / fix"]]);
   assert.equal(model.persisted.terminals["devbox/t1s"].latest_card.resolved, true);
 });
 
@@ -100,7 +101,35 @@ test("end posts in the topic and collapses the latest card", async () => {
   assert.deepEqual(calls, [
     ["replyText", "om_root", "devbox/t1s 已结束。"],
     ["patchCard", "om_card", "已结束"],
+    ["patchCard", "om_root", "myapp / fix"],
   ]);
+});
+
+test("end with no open reminder still shows the end on the topic card, once", async () => {
+  const { executor, calls } = setup({ root_message_id: "om_root", ended: true });
+  await executor.perform({ type: "end", address: "devbox/t1s" });
+  assert.deepEqual(calls, [["replyText", "om_root", "devbox/t1s 已结束。"], ["patchCard", "om_root", "myapp / fix"]]);
+});
+
+test("the topic card is not changed when the topic starts with someone's command", async () => {
+  const { executor, calls } = setup({
+    root_message_id: "om_cmd", root_card: false, launch: { agent: "claude", prompt: "修复登录" },
+    latest_card: { message_id: "om_card", state: "blocked", msg: "q", status_ms: 5, resolved: false },
+  });
+  await executor.perform({ type: "resolve", address: "devbox/t1s", label: "已继续" });
+  assert.deepEqual(calls, [["patchCard", "om_card", "已继续"]]);
+});
+
+test("the topic card shows the agent's folder and, for a reminder without a message, its answer", async () => {
+  const cards = [];
+  const { executor, model, lark } = setup({ root_message_id: "om_root" });
+  lark.patchCard = async (id, card) => { cards.push(card); };
+  model.live.set("devbox/t1s", { cwd: "/home/me/myapp", fgCwd: null });
+  await executor.perform({ type: "notify", address: "devbox/t1s", status: { state: "done", app: "x", msg: "", kind: null }, statusMs: 6 });
+  const topic = model.persisted.terminals["devbox/t1s"];
+  assert.equal(topic.folder, "/home/me/myapp");
+  assert.equal(topic.latest_card.preview, null); // "line" is not an answer: no status message to find it by
+  assert.match(cards.at(-1).body.elements[0].content, /^\*\*完成了\*\*\n.*目录<\/font>　devbox &#126;\/myapp/);
 });
 
 test("run sends keys or text and confirms in the thread", async () => {
