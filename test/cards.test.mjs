@@ -88,6 +88,26 @@ test("collapsed card is grey with a label and no controls", () => {
   assert.equal(findAll(c, (n) => n.tag === "button" || n.tag === "form" || n.tag === "input").length, 0);
 });
 
+test("collapsed card keeps what the reminder said: the answer, or the screen", () => {
+  const reply = { text: "## 结论\n改好了", markdown: true };
+  const live = statusCard({ title: "x", status: { state: "done", app: "pi", msg: "", kind: null }, screen: "s", reply });
+  const folded = collapsedCard({ title: "x", state: "done", msg: "", label: "已继续", reply });
+  assert.equal(folded.header.template, "grey");
+  assert.equal(folded.header.title.content, "完成了");
+  const notControls = (els) => els.filter((e) => e.tag !== "form" && e.tag !== "column_set");
+  assert.deepEqual(folded.body.elements, notControls(live.body.elements));
+  assert.equal(findAll(folded, byTag("collapsible_panel"))[0].header.title.content, "回复全文");
+
+  const asked = collapsedCard({ title: "x", state: "blocked", msg: "要继续吗？", label: "已继续", screen: "1. 是\n2. 否" });
+  const panel = findAll(asked, byTag("collapsible_panel"));
+  assert.equal(panel.length, 1);
+  assert.equal(panel[0].header.title.content, "屏幕最后几行");
+  assert.equal(findAll(asked, (n) => n.tag === "button" || n.tag === "form" || n.tag === "input").length, 0);
+
+  const old = collapsedCard({ title: "x", state: "done", msg: "好了", label: "已结束" });
+  assert.deepEqual(old.body.elements, [{ tag: "markdown", content: "**好了**" }]);
+});
+
 test("root card without a reminder yet: blue, running, the agent, its place and its address", () => {
   const c = rootCard({ address: "devbox/t21", title: "修复登录页的 bug", detail: "antigravity · myapp / 9" });
   assert.equal(c.header.template, "blue");
@@ -200,8 +220,8 @@ test("an answer read from the agent's own record is shown as markdown, not as sc
 test("markdown bold and code marks in the message are dropped instead of shown", () => {
   const c = statusCard({ address: "t1", title: "x", status: { state: "done", app: "a", msg: "结论：**不是** `FEATURE_X` 的问题", kind: null }, screen: "" });
   assert.equal(c.body.elements[0].content, "**结论：不是 FEATURE&#95;X 的问题**");
-  const folded = collapsedCard({ address: "t1", title: "x", state: "done", msg: "**粗体** `x`", label: "已结束" });
-  assert.equal(folded.body.elements[0].content, "粗体 x");
+  const folded = collapsedCard({ title: "x", state: "done", msg: "**粗体** `x`", label: "已结束" });
+  assert.equal(folded.body.elements[0].content, "**粗体 x**");
 });
 
 test("a card with the longest allowed answer stays under the 30 KB limit", () => {

@@ -87,7 +87,7 @@ hc run --bg --name fake-agent -- sh dev/fake-agent.sh
 
 ### 出方向：agent 状态变成卡片
 
-只在 agent 刚进入 blocked、error 或 done 时提醒，并用 `notified_status_ms` 去重。第一次提醒先在群里发话题首卡，之后的状态卡片都回复在这个话题里。agent 继续干活后，旧卡片会被收起变灰，免得点到过期的按钮。完成和出错的卡片带“回复全文”：pi、codex、agy 从它们自己的会话记录里读（agy 要靠 Herdr 的 agy hook 给终端打上对话 id 标签），读不到或者是其他 agent 时，从终端历史里截取。
+只在 agent 刚进入 blocked、error 或 done 时提醒，并用 `notified_status_ms` 去重。第一次提醒先在群里发话题首卡，之后的状态卡片都回复在这个话题里。agent 继续干活后，旧卡片会被收起变灰、去掉按钮和输入框，免得点到过期的按钮；卡片上的消息、回复全文和屏幕都留着，话题里能看到整个过程。完成和出错的卡片带“回复全文”：pi、codex、agy 从它们自己的会话记录里读（agy 要靠 Herdr 的 agy hook 给终端打上对话 id 标签），读不到或者是其他 agent 时，从终端历史里截取。
 
 桥重启或断线重连后，`hc` 会给一份当前所有终端的快照，`policy` 拿它和 `state.json` 对账：补发停机期间卡住或出错、还没提醒过的 agent，收起已经过时的卡片，话题名有变化的顺手改首卡标题。
 
