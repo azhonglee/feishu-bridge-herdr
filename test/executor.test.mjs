@@ -62,7 +62,9 @@ test("the first notify opens a topic, then replies with the status card", async 
   ]);
   const topic = model.persisted.terminals["devbox/t1s"];
   assert.equal(topic.root_message_id, "om_root1");
-  assert.deepEqual(topic.latest_card, { message_id: "om_card2", state: "blocked", msg: "继续吗？", preview: null, status_ms: 5, resolved: false });
+  assert.deepEqual(topic.latest_card, {
+    message_id: "om_card2", state: "blocked", msg: "继续吗？", preview: null, status_ms: 5, resolved: false, screen: "line", reply: null,
+  });
   assert.ok(store.saves >= 2);
 });
 
@@ -78,6 +80,37 @@ test("a later notify reuses the topic and collapses the previous card", async ()
     ["patchCard", "om_old", "已被新提醒取代"],
     ["patchCard", "om_root", "myapp / fix"],
   ]);
+});
+
+test("a collapsed card keeps the reminder's answer, which then leaves state.json", async () => {
+  const sent = [];
+  const reply = { text: "改好了，见 PR", markdown: true };
+  const { executor, model, lark } = setup({
+    root_message_id: "om_root",
+    latest_card: { message_id: "om_card", state: "done", msg: "", preview: "改好了", status_ms: 5, resolved: false, screen: null, reply },
+  });
+  lark.patchCard = async (id, card) => { sent.push([id, card]); };
+  await executor.perform({ type: "resolve", address: "devbox/t1s", label: "已继续", state: "working" });
+  const [id, card] = sent[0];
+  assert.equal(id, "om_card");
+  assert.equal(card.header.text_tag_list[0].text.content, "已继续");
+  assert.equal(card.body.elements[1].elements[0].content, "改好了，见 PR");
+  const latest = model.persisted.terminals["devbox/t1s"].latest_card;
+  assert.equal("reply" in latest || "screen" in latest, false);
+  assert.equal(latest.preview, "改好了");
+});
+
+test("a newer reminder collapses the earlier one with its screen still on it", async () => {
+  const sent = [];
+  const { executor, lark } = setup({
+    root_message_id: "om_root",
+    latest_card: { message_id: "om_old", state: "blocked", msg: "q", status_ms: 4, resolved: false, screen: "1. 是", reply: null },
+  });
+  lark.patchCard = async (id, card) => { sent.push([id, card]); };
+  await executor.perform({ type: "notify", address: "devbox/t1s", status: done, statusMs: 6 });
+  const [id, card] = sent.find(([i]) => i === "om_old");
+  assert.equal(card.header.text_tag_list[0].text.content, "已被新提醒取代");
+  assert.match(card.body.elements[1].elements[0].content, /1\. 是/);
 });
 
 test("resolve collapses the latest card once", async () => {
