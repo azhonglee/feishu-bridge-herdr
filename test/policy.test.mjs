@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { ENDED_TTL_MS, applyEvent, createModel, launchTitle, pruneTopics, taskHead, topicTitle } from "../lib/policy.mjs";
+import { ENDED_TTL_MS, LATE_LAUNCH_MS, applyEvent, createModel, launchTitle, pruneTopics, taskHead, topicTitle } from "../lib/policy.mjs";
 
 const fresh = () => createModel({ version: 1, chat_id: "oc_chat", terminals: {}, handled_message_ids: [] });
 const st = (address, state, msg = "", statusMs = 1, kind = null) => ({
@@ -326,4 +326,67 @@ test("ended topics and agents of unknown type are not renamed", () => {
   m.persisted.terminals.t1 = topic({ title: "old", ended: true });
   m.persisted.terminals.t2 = topic({ title: "old", app: undefined });
   assert.deepEqual(applyEvent(m, snap([term("t1", "working", 1, { where: "a / 1 · 名字" }), term("t2", null, 1, { where: "a / 1 · 名字" })])), []);
+});
+
+// A launch whose window answered too late, and the terminal Herdr opened for it.
+const SINCE = 1_000_000;
+const late = (extra = {}) => ({
+  kind: "spawn", action: { replyTo: "om_cmd" }, machine: "devbox", folder: "/home/me/ma",
+  argv: ["agy", "--prompt-interactive", "线上还有问题吗"], sinceMs: SINCE, untilMs: SINCE + LATE_LAUNCH_MS, ...extra,
+});
+const created = (address, extra = {}) => ({
+  kind: "meta", address, seq: null, where: "ma · agy / 1 · ma", name: null, cwd: "/home/me/ma", fgCwd: null,
+  argv: ["sh", "-c", "…", "sh", "agy", "--prompt-interactive", "线上还有问题吗"], createdMs: SINCE + 500, ...extra,
+});
+
+test("a late launch is adopted when its terminal appears", () => {
+  const m = fresh();
+  const launch = late();
+  m.launches.push(launch);
+  assert.deepEqual(applyEvent(m, created("devbox/t2p"), SINCE + 1000), [{ type: "adopt", address: "devbox/t2p", launch }]);
+  assert.deepEqual(m.launches, []);
+});
+
+test("a local late launch is adopted by a terminal on this computer", () => {
+  const m = fresh();
+  m.launches.push(late({ machine: null }));
+  assert.deepEqual(applyEvent(m, created("t50"), SINCE + 1000).map((a) => a.type), ["adopt"]);
+});
+
+test("a terminal that is not the late launch's is left alone", () => {
+  const others = [
+    created("cnbox/t2p"),
+    created("t2p"),
+    created("devbox/t2p", { cwd: "/home/me/other" }),
+    created("devbox/t2p", { argv: ["sh", "-c", "…", "sh", "agy", "--prompt-interactive", "别的任务"] }),
+    created("devbox/t2p", { createdMs: SINCE - 10 * 60_000 }),
+    created("devbox/t2p", { createdMs: null }),
+  ];
+  for (const ev of others) {
+    const m = fresh();
+    m.launches.push(late());
+    assert.deepEqual(applyEvent(m, ev, SINCE + 1000), [], JSON.stringify(ev));
+    assert.equal(m.launches.length, 1);
+  }
+  const m = fresh();
+  m.launches.push(late());
+  m.persisted.terminals["devbox/t2p"] = topic();
+  assert.deepEqual(applyEvent(m, created("devbox/t2p"), SINCE + 1000).filter((a) => a.type === "adopt"), []);
+  assert.equal(m.launches.length, 1);
+});
+
+test("a late launch is forgotten once its wait is over", () => {
+  const m = fresh();
+  m.launches.push(late());
+  assert.deepEqual(applyEvent(m, created("devbox/t2p"), SINCE + LATE_LAUNCH_MS + 1), []);
+  assert.deepEqual(m.launches, []);
+});
+
+test("a snapshot adopts a late launch's terminal too", () => {
+  const m = fresh();
+  const launch = late();
+  m.launches.push(launch);
+  const t = term("devbox/t2p", "working", 1, { cwd: "/home/me/ma", fgCwd: null, argv: created("x").argv, createdMs: SINCE + 500 });
+  assert.deepEqual(applyEvent(m, snap([t]), SINCE + 1000), [{ type: "adopt", address: "devbox/t2p", launch }]);
+  assert.deepEqual(m.launches, []);
 });

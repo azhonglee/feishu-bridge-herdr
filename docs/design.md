@@ -37,7 +37,7 @@
 以下内容在 2026-12-10 用 hc 0.1.23 和 lark-cli 1.0.100 实际跑过：
 
 - 本机的 `hc events --json` 同时包含远程机器的终端，地址形如 `devbox/t1s`。
-- 输出的第一行是快照 `{seq, terminals: [...]}`，每个终端带 `address`、`status`、`labels.where`、`state`、`name`。
+- 输出的第一行是快照 `{seq, terminals: [...]}`，每个终端带 `address`、`status`、`labels.where`、`state`、`name`，以及完整记录里的 `cwd`、`argv`、`created_ms`。`created` 事件的 `data` 也是这样一份完整记录。
 - 之后每行是一个 JSON-RPC 通知：`{"method":"event","params":{"type","terminal","seq","data"}}`。
   - `type` 包括：`created`、`foreground`、`status`、`turn`、`title`、`labels`、`finished`、`removed`、`missed`、`heartbeat`。
   - `status` 事件的 `data.status` 是 `{state, app, msg?, kind?}`，`kind` 只有 blocked 时才可能出现，取值 `permission`、`question` 或 `auth`。
@@ -135,6 +135,12 @@
    - 成功后收起旧终端的最新卡片（“已换成 <新地址>”），把话题记录从旧地址移到新地址（`launch.prompt` 保留原来的任务），回复“已在 <机器:目录> 重新启动 <agent>（<地址>），之后的提醒接着发在这个话题里。”。旧 space 不关。
    - agent 还在运行时，话题里的 `/xxx`（包括四个 agent 名）照旧当文字发给它；其他文字在没有 agent 时的回复会附上怎么重开的提示。
 
+8. 窗口没及时应答：herdr-app 报 “the window did not answer”，或桥等它超过 60 秒时，space 可能还在打开（比如远程机器刚重连，建终端慢），不当作失败：
+   - 回复“启动 <agent> 时 Herdr 窗口没有及时应答（<原因>），它可能还在打开；开出来后会在这里回复。”（重开时是“重新启动 <agent>”）。话题不登记，重开时旧终端的话题也先不动。
+   - 桥在内存里记下这次启动：机器、解析后的目录、argv 的结尾（agent 命令加任务，herdr-app 把任务放在 argv 最后）、开始时间，等 10 分钟。
+   - hc 的 `created` 事件或快照里出现的新终端，满足这几条就是它：在同一台机器上、终端 `cwd` 等于那个目录、`argv` 以同样的结尾收尾、`created_ms` 不早于开始时间减 2 分钟（远程机器的时钟可能有偏差）、还没有话题。认出后照第 5、7 步登记话题并回复“已在 … 启动”。
+   - 10 分钟内没出现就不再等，也不再回复。桥重启后不再等。
+
 ## 状态文件 `state.json`
 
 ```json
@@ -231,10 +237,10 @@
 ## 测试
 
 - **单测**（`node --test`）：
-  - `hc-events`：快照、status、finished、removed、missed（带或不带快照）、heartbeat、`seq`，以及非法行。
-  - `policy`：每一种状态变化该不该发；同一个 `status_ms` 不重复发；快照对账（收起过时卡片、结束已结束的话题、补发 blocked/error、不补发 done）；`seq` 不大于快照的事件被丢掉；清理结束超过 7 天的话题。
+  - `hc-events`：快照、status、created（带 `argv` 和 `created_ms`）、finished、removed、missed（带或不带快照）、heartbeat、`seq`，以及非法行。
+  - `policy`：每一种状态变化该不该发；同一个 `status_ms` 不重复发；快照对账（收起过时卡片、结束已结束的话题、补发 blocked/error、不补发 done）；`seq` 不大于快照的事件被丢掉；清理结束超过 7 天的话题；窗口没及时应答的启动，只认同一台机器、同一目录、argv 结尾相同、启动之后建的新终端，等满 10 分钟就忘掉。
   - `log`：按大小轮转，只留一份旧文件。
-  - `projects`、`commands`、`herdr`：项目配置校验；命令解析与各种拒绝；space.new 的参数、`~` 解析和远程 home 缓存。
+  - `projects`、`commands`、`herdr`：项目配置校验；命令解析与各种拒绝；space.new 的参数、`~` 解析和远程 home 缓存；窗口没及时应答或超时的报错带上怎么认出那个终端。
   - `actions`：非本人的操作被忽略；旧卡片被拒绝；终端已结束被拒绝；按钮翻译成 `hc keys`；blocked 时文字带 `--force`。
   - `cards`：每种状态生成的卡片结构正确，按钮的回调数据里带着按键；15 行、每行 200 字的屏幕内容生成的卡片不超过 30 KB（飞书改卡片的上限）。
 - `executor`：用假的 hc、lark、store 检查发卡片、开话题、折叠旧卡片、回复确认和报错的调用顺序。

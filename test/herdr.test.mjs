@@ -73,3 +73,24 @@ test("errors from herdr-app are thrown with its message", async () => {
   await assert.rejects(fail({ code: 0, stdout: "{}", stderr: "" }), /herdr-app did not return a terminal/);
   await assert.rejects(fail({ code: -1, stdout: "", stderr: "spawn herdr-app ENOENT" }), /ENOENT/);
 });
+
+test("a window that answers too late may still open the space: the error says what to look for", async () => {
+  const f = fakeRun({ opened: { code: 1, stdout: '{ "error": "the window did not answer" }', stderr: "" } });
+  const err = await createHerdr(f.run).openAgentSpace(space).catch((e) => e);
+  assert.match(err.message, /the window did not answer/);
+  assert.deepEqual(err.late, { machine: "devbox", folder: "/home/me/code/myapp", argv: ["codex", "--no-daemon", "--help 修 bug"] });
+});
+
+test("herdr-app running out of time is late too; an agent with its task in argv is looked for by argv alone", async () => {
+  const f = fakeRun({ opened: { code: -1, stdout: "", stderr: "\n[run] timed out after 60000 ms" } });
+  const argv = ["agy", "--dangerously-skip-permissions", "--prompt-interactive", "修 bug"];
+  const err = await createHerdr(f.run, { localHome: "/Users/me" }).openAgentSpace({ ...space, machine: null, argv, task: null }).catch((e) => e);
+  assert.match(err.message, /timed out/);
+  assert.deepEqual(err.late, { machine: null, folder: "/Users/me/code/myapp", argv });
+});
+
+test("other herdr-app errors are not late", async () => {
+  const f = fakeRun({ opened: { code: 1, stdout: '{ "error": "no window" }', stderr: "" } });
+  const err = await createHerdr(f.run).openAgentSpace(space).catch((e) => e);
+  assert.equal(err.late, undefined);
+});
