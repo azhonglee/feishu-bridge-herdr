@@ -3,7 +3,8 @@ import test from "node:test";
 import { MAX_REPLY_BYTES } from "../lib/reply.mjs";
 import assert from "node:assert/strict";
 import {
-  ENTER_KEYS, KEY_BUTTONS, REPLY_INPUT, collapsedCard, escapeMd, rootCard, screenBlock, statusCard,
+  ENTER_KEYS, KEY_BUTTONS, REPLY_INPUT, collapsedCard, escapeMd, folderLabel, oneLine, rootCard, screenBlock, statusCard,
+  timeLabel,
 } from "../lib/cards.mjs";
 
 function findAll(node, pred, out = []) {
@@ -87,14 +88,67 @@ test("collapsed card is grey with a label and no controls", () => {
   assert.equal(findAll(c, (n) => n.tag === "button" || n.tag === "form" || n.tag === "input").length, 0);
 });
 
-test("root card is blue: what the agent does, then the agent, its place and its address", () => {
+test("root card without a reminder yet: blue, running, the agent, its place and its address", () => {
   const c = rootCard({ address: "devbox/t21", title: "修复登录页的 bug", detail: "antigravity · myapp / 9" });
   assert.equal(c.header.template, "blue");
   assert.equal(c.header.title.content, "修复登录页的 bug");
   assert.equal(c.header.subtitle.content, "antigravity · myapp / 9 · devbox/t21");
-  assert.equal(c.config.summary.content, "修复登录页的 bug");
+  assert.equal(c.config.summary.content, "运行中 · 修复登录页的 bug");
+  assert.equal(c.body.elements[0].content, "**运行中**");
   const local = rootCard({ address: "t7", title: "herdr-app / 2 · pi", detail: null });
   assert.equal(local.header.subtitle.content, "本机 t7");
+});
+
+test("root card shows the latest reminder, the task, the folder and the time", () => {
+  const c = rootCard({
+    address: "sgbox/t2n", title: "ma / 3 · pi", detail: null,
+    latest: { state: "blocked", msg: "要运行 **rm** 吗？", status_ms: new Date(2026, 11, 11, 21, 34).getTime(), resolved: false },
+    task: "排查登录\n然后修好", folder: "/home/me/code/ma",
+  });
+  assert.equal(c.header.template, "orange");
+  assert.equal(c.config.summary.content, "需要你处理 · ma / 3 · pi");
+  assert.equal(c.body.elements[0].content, [
+    "**需要你处理** · 要运行 rm 吗？",
+    "<font color='grey'>任务</font>　排查登录 然后修好",
+    "<font color='grey'>目录</font>　sgbox &#126;/code/ma",
+    "<font color='grey'>提醒</font>　12-11 21:34",
+  ].join("\n"));
+});
+
+test("root card: a done reminder without a message shows the answer's start; resolved and ended ones go back", () => {
+  const latest = { state: "done", msg: "", preview: "改好了", status_ms: null, resolved: false };
+  const done = rootCard({ address: "t7", title: "x", latest });
+  assert.equal(done.header.template, "green");
+  assert.equal(done.body.elements[0].content, "**完成了** · 改好了");
+  const seen = rootCard({ address: "t7", title: "x", latest: { ...latest, resolved: true, label: "已继续" } });
+  assert.equal(seen.header.template, "blue");
+  assert.equal(seen.body.elements[0].content, "**已继续** · 上次完成了：改好了");
+  const finished = rootCard({ address: "t7", title: "x", latest: { ...latest, state: "blocked", resolved: true, label: "已完成", resolved_state: "done" } });
+  assert.equal(finished.header.template, "green");
+  const exited = rootCard({ address: "t7", title: "x", latest: { ...latest, resolved: true, label: "agent 已退出", resolved_state: null } });
+  assert.equal(exited.header.template, "grey");
+  assert.equal(exited.body.elements[0].content, "**agent 已退出** · 上次完成了：改好了");
+  const ended = rootCard({ address: "t7", title: "x", latest, ended: true });
+  assert.equal(ended.header.template, "grey");
+  assert.equal(ended.body.elements[0].content, "**已结束** · 改好了");
+});
+
+test("root card leaves out a task that is only markdown marks or space", () => {
+  const c = rootCard({ address: "t7", title: "x", task: " ** \n `` " });
+  assert.equal(c.body.elements[0].content, "**运行中**");
+});
+
+test("oneLine, timeLabel and folderLabel", () => {
+  assert.equal(oneLine("## 结论\n- **a** `b`\n\nc"), "结论 a b c");
+  assert.equal(oneLine("一二三四五", 3), "一二三…");
+  assert.equal(timeLabel(new Date(2026, 11, 11, 9, 5).getTime()), "12-11 09:05");
+  assert.equal(timeLabel(new Date(2027, 0, 2, 23, 59).getTime()), "01-02 23:59");
+  assert.equal(timeLabel(null), null);
+  assert.equal(timeLabel(Number.NaN), null);
+  assert.equal(folderLabel("t7", "/Users/me/x"), "本机 ~/x");
+  assert.equal(folderLabel("box/t7", "/root"), "box ~");
+  assert.equal(folderLabel("box/t7", "/srv/app"), "box /srv/app");
+  assert.equal(folderLabel("t7", null), null);
 });
 
 test("a full screen stays under the 30 KB patch limit", () => {
