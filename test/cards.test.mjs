@@ -3,8 +3,8 @@ import test from "node:test";
 import { MAX_REPLY_BYTES } from "../lib/reply.mjs";
 import assert from "node:assert/strict";
 import {
-  ENTER_KEYS, KEY_BUTTONS, REPLY_INPUT, collapsedCard, escapeMd, folderLabel, oneLine, rootCard, screenBlock, statusCard,
-  timeLabel,
+  ENTER_KEYS, KEY_BUTTONS, REPLY_INPUT, collapsedCard, escapeMd, folderLabel, keysLabel, oneLine, rootCard, screenBlock,
+  statusCard, timeLabel,
 } from "../lib/cards.mjs";
 
 function findAll(node, pred, out = []) {
@@ -28,7 +28,7 @@ test("screenBlock wraps text in a code block and defuses fences", () => {
 });
 
 
-test("blocked card: orange, kind tag, open screen, 7 key buttons and a reply form", () => {
+test("blocked card: orange, kind tag, open screen, two rows of keys and a reply form", () => {
   const c = statusCard({ address: "devbox/t1s", title: "myapp / fix", status: blocked, screen: "line 1\nline 2" });
   assert.equal(c.schema, "2.0");
   assert.equal(c.header.template, "orange");
@@ -46,8 +46,11 @@ test("blocked card: orange, kind tag, open screen, 7 key buttons and a reply for
   const keyButtons = findAll(c, (n) => n.tag === "button" && n.behaviors);
   assert.deepEqual(keyButtons.map((b) => b.behaviors[0].value), KEY_BUTTONS.map((b) =>
     ENTER_KEYS.has(b.key) ? { op: "key", key: b.key, enter: true } : { op: "key", key: b.key }));
-  assert.deepEqual(keyButtons.map((b) => b.text.content), ["1", "2", "3", "y ⏎", "n ⏎", "回车", "Esc"]);
-  assert.equal(keyButtons[0].type, "primary_filled");
+  assert.deepEqual(keyButtons.map((b) => b.text.content), ["1", "2", "3", "4", "y ⏎", "n ⏎", "↑", "↓", "回车", "Esc"]);
+  const rows = findAll(c, byTag("column_set"));
+  assert.deepEqual(rows.map((r) => r.columns.map((col) => col.elements[0].text.content)), [
+    ["1", "2", "3", "4", "y ⏎", "n ⏎"], ["↑", "↓", "回车", "Esc"],
+  ]);
 
   const form = findAll(c, byTag("form"));
   assert.equal(form.length, 1);
@@ -73,7 +76,7 @@ test("error card is red; an empty screen has no panel; the message is escaped", 
   assert.equal(c.body.elements[0].content, "**bad &#42;thing&#42;**");
 });
 
-test("an empty message falls back to the state label", () => {
+test("a card with nothing else to show falls back to the state label", () => {
   const c = statusCard({ address: "t1", title: "x", status: { state: "done", app: "a", msg: "", kind: null }, screen: "" });
   assert.equal(c.body.elements[0].content, "**完成了**");
 });
@@ -153,6 +156,17 @@ test("root card: a done reminder without a message shows the answer's start; res
   assert.equal(ended.body.elements[0].content, "**已结束** · 改好了");
 });
 
+test("a running topic's card carries no instructions; an ended one says how to start an agent there again", () => {
+  const running = rootCard({ address: "t7", title: "x" });
+  assert.equal(running.body.elements.length, 1);
+  const ended = rootCard({ address: "t7", title: "x", ended: true, task: "修 bug" });
+  assert.equal(ended.body.elements.length, 2);
+  assert.match(ended.body.elements[1].content, /\/codex、\/claude、\/pi 或 \/agy（后面可加补充说明）/);
+  const noTask = rootCard({ address: "t7", title: "x", ended: true });
+  assert.match(noTask.body.elements[1].content, /\/codex、\/claude、\/pi 或 \/agy 加上任务/);
+  assert.doesNotMatch(ended.body.elements[1].content, /会发到它的终端/);
+});
+
 test("root card leaves out a task that is only markdown marks or space", () => {
   const c = rootCard({ address: "t7", title: "x", task: " ** \n `` " });
   assert.equal(c.body.elements[0].content, "**运行中**");
@@ -181,16 +195,45 @@ test("C1: a permission card has no form or input and no primary_filled button", 
   const c = statusCard({ address: "t1", title: "x", status: { ...blocked, kind: "permission" }, screen: "" });
   assert.equal(findAll(c, (n) => n.tag === "form" || n.tag === "input").length, 0);
   const buttons = findAll(c, byTag("button"));
-  assert.equal(buttons.length, 7);
+  assert.equal(buttons.length, 10);
   assert.ok(buttons.every((b) => b.type === "default"));
-  assert.deepEqual(buttons.map((b) => b.text.content), ["1", "2", "3", "y", "n", "回车", "Esc"]);
+  assert.deepEqual(buttons.map((b) => b.text.content), ["1", "2", "3", "4", "y", "n", "↑", "↓", "回车", "Esc"]);
   assert.ok(buttons.every((b) => b.behaviors[0].value.enter === undefined));
 });
 
-test("a question card keeps the form and a primary 1 button", () => {
+test("a question card keeps the form, and no key is picked out as the one to press", () => {
   const c = statusCard({ address: "t1", title: "x", status: blocked, screen: "" });
   assert.equal(findAll(c, byTag("form")).length, 1);
-  assert.equal(findAll(c, (n) => n.tag === "button" && n.behaviors)[0].type, "primary_filled");
+  assert.ok(findAll(c, byTag("button")).every((b) => b.type === "default"));
+});
+
+test("a done or error card takes several lines of reply; a question's box stays one line", () => {
+  const done = statusCard({ title: "x", status: { state: "done", app: "a", msg: "好了", kind: null }, screen: "" });
+  assert.equal(findAll(done, byTag("input"))[0].input_type, "multiline_text");
+  const failed = statusCard({ title: "x", status: { state: "error", app: "a", msg: "坏了", kind: null }, screen: "" });
+  assert.equal(findAll(failed, byTag("input"))[0].input_type, "multiline_text");
+  const asked = statusCard({ title: "x", status: blocked, screen: "" });
+  assert.equal(findAll(asked, byTag("input"))[0].input_type, undefined);
+});
+
+test("a message the answer starts with is not shown twice", () => {
+  const status = { state: "done", app: "claude", msg: "结论：**不是** `FEATURE_X` 的问题", kind: null };
+  const c = statusCard({ title: "x", status, screen: "x", reply: { text: "结论：不是 FEATURE_X 的问题\n\n下一步：发布", markdown: false } });
+  assert.deepEqual(c.body.elements.map((e) => e.tag), ["collapsible_panel", "form"]);
+  const md = statusCard({ title: "x", status, screen: "x", reply: { text: "结论：**不是** `FEATURE_X` 的问题\n\n下一步", markdown: true } });
+  assert.equal(md.body.elements[0].tag, "collapsible_panel");
+});
+
+test("a message that is not how the answer starts stays above it", () => {
+  const c = statusCard({ title: "x", status: { state: "done", app: "agy", msg: "已合并 PR", kind: null }, screen: "x", reply: { text: "## 总结\n改了三处", markdown: true } });
+  assert.equal(c.body.elements[0].content, "**已合并 PR**");
+  assert.equal(c.body.elements[1].tag, "collapsible_panel");
+});
+
+test("a card whose screen is all it has to show opens it", () => {
+  const c = statusCard({ title: "x", status: { state: "done", app: "pi", msg: "", kind: null }, screen: "last line" });
+  assert.deepEqual(c.body.elements.map((e) => e.tag), ["collapsible_panel", "form"]);
+  assert.equal(c.body.elements[0].expanded, true);
 });
 
 test("M7: the reply input is required", () => {
@@ -214,7 +257,7 @@ test("an answer read from the agent's own record is shown as markdown, not as sc
   const panels = findAll(c, byTag("collapsible_panel"));
   assert.equal(panels[0].header.title.content, "回复全文");
   assert.equal(panels[0].elements[0].content, reply.text);
-  assert.equal(c.body.elements[0].content, "**完成了**");
+  assert.equal(c.body.elements[0].tag, "collapsible_panel");
 });
 
 test("markdown bold and code marks in the message are dropped instead of shown", () => {
@@ -228,4 +271,39 @@ test("a card with the longest allowed answer stays under the 30 KB limit", () =>
   const reply = "长".repeat(Math.floor(MAX_REPLY_BYTES / 3));
   const c = statusCard({ address: "devbox/t1s", title: "t".repeat(60), status: { state: "done", app: "a", msg: "m".repeat(500), kind: null }, screen: "x", reply: { text: reply, markdown: false } });
   assert.ok(Buffer.byteLength(JSON.stringify(c)) < 30 * 1024);
+});
+
+const at = new Date(2026, 11, 12, 21, 34).getTime();
+
+test("a reminder card ends with what was sent from it, in order, and when", () => {
+  const sent = [{ text: "↓", at: at - 60_000 }, { text: "回车", at }];
+  const c = statusCard({ title: "x", status: blocked, screen: "1. 是", sent });
+  assert.deepEqual(c.body.elements.at(-1), {
+    tag: "markdown", content: "<font color='grey'>已发送　↓ 回车 · 12-12 21:34</font>", text_size: "notation",
+  });
+  const untouched = statusCard({ title: "x", status: blocked, screen: "1. 是" });
+  assert.equal(untouched.body.elements.at(-1).tag, "form");
+  assert.equal(statusCard({ title: "x", status: blocked, screen: "1. 是", sent: [] }).body.elements.at(-1).tag, "form");
+});
+
+test("words sent from a card are shown as plain text", () => {
+  const c = statusCard({ title: "x", status: blocked, screen: "", sent: [{ text: "「换个 *方案*」", at }] });
+  assert.equal(c.body.elements.at(-1).content, "<font color='grey'>已发送　「换个 &#42;方案&#42;」 · 12-12 21:34</font>");
+});
+
+test("a collapsed card keeps what was sent from it", () => {
+  const c = collapsedCard({ title: "x", state: "blocked", msg: "q", label: "已继续", screen: "1. 是", sent: [{ text: "y ⏎", at }] });
+  assert.equal(c.body.elements.at(-1).content, "<font color='grey'>已发送　y ⏎ · 12-12 21:34</font>");
+  assert.equal(findAll(c, (n) => n.tag === "button" || n.tag === "form").length, 0);
+});
+
+test("keysLabel names presses the way their buttons do", () => {
+  assert.equal(keysLabel(["y", "enter"]), "y ⏎");
+  assert.equal(keysLabel(["y"]), "y");
+  assert.equal(keysLabel(["enter"]), "回车");
+  assert.equal(keysLabel(["esc"]), "Esc");
+  assert.equal(keysLabel(["1"]), "1");
+  assert.equal(keysLabel(["4"]), "4");
+  assert.equal(keysLabel(["up"]), "↑");
+  assert.equal(keysLabel(["down"]), "↓");
 });

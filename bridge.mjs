@@ -48,7 +48,13 @@ async function main() {
 
   const herdr = createHerdr(run);
   const projectsFile = process.env.FEISHU_BRIDGE_PROJECTS || undefined;
-  const executor = createExecutor({ model, hc, lark, store, herdr, log });
+  // Everything that changes the model runs one at a time, in order.
+  let queue = Promise.resolve();
+  const enqueue = (task) => {
+    queue = queue.then(task).catch((err) => log(`queue error: ${err.stack || err}`));
+  };
+  const later = (ms, task) => setTimeout(() => enqueue(task), ms).unref();
+  const executor = createExecutor({ model, hc, lark, store, herdr, log, later });
 
   // A message is first a reply to an agent's topic; otherwise it may be a /<agent> command, in the
   // group or in the owner's private chat with the bot.
@@ -67,11 +73,6 @@ async function main() {
     if (action.type === "ignore") log(`message ${ev?.message_id ?? "?"} (${ev?.chat_type ?? "?"} ${ev?.chat_id ?? "?"}) ignored`);
     return executor.perform(action);
   };
-  let queue = Promise.resolve();
-  const enqueue = (task) => {
-    queue = queue.then(task).catch((err) => log(`queue error: ${err.stack || err}`));
-  };
-
   const prune = async () => {
     const dropped = pruneTopics(model.persisted);
     await store.save(model.persisted);

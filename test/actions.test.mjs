@@ -1,11 +1,12 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { MAX_HANDLED, planCardAction, planThreadMessage, stripMentions, RESTART_HINT } from "../lib/actions.mjs";
+import { MAX_HANDLED, planCardAction, planThreadMessage, stripMentions } from "../lib/actions.mjs";
+import { restartHint } from "../lib/cards.mjs";
 import { createModel } from "../lib/policy.mjs";
 
 const OWNER = "ou_me";
 
-function setup({ state = "blocked", resolved = false, ended = false, live = true, kind = null, bare = false, latest = true } = {}) {
+function setup({ state = "blocked", resolved = false, ended = false, live = true, kind = null, bare = false, latest = true, launch } = {}) {
   const m = createModel({
     version: 1,
     chat_id: "oc_chat",
@@ -16,6 +17,7 @@ function setup({ state = "blocked", resolved = false, ended = false, live = true
         notified_status_ms: 5,
         latest_card: latest ? { message_id: "om_card", state, msg: "q", status_ms: 5, resolved } : null,
         ended,
+        ...(launch ? { launch } : {}),
       },
     },
     handled_message_ids: [],
@@ -37,7 +39,7 @@ test("clicks from anyone else are ignored", () => {
 test("a key button becomes hc keys", () => {
   const m = setup();
   assert.deepEqual(planCardAction(m, keyClick("y"), OWNER), {
-    type: "run", address: "devbox/t1s", replyTo: "om_card", cmd: { kind: "keys", keys: ["y"] },
+    type: "run", address: "devbox/t1s", replyTo: "om_card", card: true, cmd: { kind: "keys", keys: ["y"] },
   });
   assert.deepEqual(m.persisted.handled_message_ids, ["ev1"]);
 });
@@ -59,6 +61,12 @@ test("enter is never added on a permission prompt or to other keys", () => {
   assert.deepEqual(planCardAction(setup({ kind: "question" }), click({ action_value: JSON.stringify({ op: "key", key: "y", enter: "yes" }) }), OWNER).cmd, { kind: "keys", keys: ["y"] });
 });
 
+test("the fourth choice and the arrow keys can be pressed", () => {
+  for (const key of ["4", "up", "down"]) {
+    assert.deepEqual(planCardAction(setup(), keyClick(key), OWNER).cmd, { kind: "keys", keys: [key] });
+  }
+});
+
 test("unknown keys are ignored", () => {
   assert.deepEqual(planCardAction(setup(), keyClick("rm -rf"), OWNER), { type: "ignore" });
   assert.deepEqual(planCardAction(setup(), click({ action_value: "not json" }), OWNER), { type: "ignore" });
@@ -66,7 +74,7 @@ test("unknown keys are ignored", () => {
 
 test("a form reply becomes hc send, forced only while blocked", () => {
   assert.deepEqual(planCardAction(setup(), formClick("  换个方案  "), OWNER), {
-    type: "run", address: "devbox/t1s", replyTo: "om_card", cmd: { kind: "send", text: "换个方案", force: true },
+    type: "run", address: "devbox/t1s", replyTo: "om_card", card: true, cmd: { kind: "send", text: "换个方案", force: true },
   });
   assert.equal(planCardAction(setup({ state: "done" }), formClick("继续"), OWNER).cmd.force, false);
   assert.deepEqual(planCardAction(setup(), formClick("   "), OWNER), { type: "ignore" });
@@ -77,8 +85,8 @@ test("old, handled or dead cards are rejected with a reason", () => {
     type: "reject", replyTo: "om_old", reason: "这张卡片已过期，请用这个话题里最新的一张。",
   });
   assert.equal(planCardAction(setup({ resolved: true }), keyClick("y"), OWNER).reason, "这个提醒已经处理过了。");
-  assert.equal(planCardAction(setup({ live: false }), keyClick("y"), OWNER).reason, "devbox/t1s 已结束。");
-  assert.equal(planCardAction(setup({ ended: true }), keyClick("y"), OWNER).reason, "devbox/t1s 已结束。");
+  assert.equal(planCardAction(setup({ live: false }), keyClick("y"), OWNER).reason, "终端已结束（devbox/t1s）。");
+  assert.equal(planCardAction(setup({ ended: true }), keyClick("y"), OWNER).reason, "终端已结束（devbox/t1s）。");
 });
 
 test("a topic message from the owner becomes hc send", () => {
@@ -100,7 +108,9 @@ test("topic messages outside the bridge's topics are ignored", () => {
 
 test("non-text and dead-terminal messages are rejected", () => {
   assert.equal(planThreadMessage(setup(), message({ message_type: "image" }), OWNER).reason, "只支持文字消息。");
-  assert.equal(planThreadMessage(setup({ live: false }), message(), OWNER).reason, `devbox/t1s 已结束。\n${RESTART_HINT}`);
+  assert.equal(planThreadMessage(setup({ live: false }), message(), OWNER).reason, `终端已结束（devbox/t1s）。\n${restartHint(false)}`);
+  const launched = setup({ live: false, launch: { agent: "codex", prompt: "修 bug" } });
+  assert.equal(planThreadMessage(launched, message(), OWNER).reason, `终端已结束（devbox/t1s）。\n${restartHint(true)}`);
 });
 
 test("mentions of the bot are stripped", () => {
@@ -131,13 +141,19 @@ test("I2: clicks from another chat are ignored and not remembered", () => {
 });
 
 test("I3: nothing is typed into a bare shell", () => {
-  const reason = "devbox/t1s 现在没有 agent 在运行。";
+  const reason = "终端里现在没有 agent 在运行（devbox/t1s）。";
   assert.deepEqual(planCardAction(setup({ bare: true }), keyClick("y"), OWNER), { type: "reject", replyTo: "om_card", reason });
-  assert.deepEqual(planThreadMessage(setup({ bare: true }), message(), OWNER), { type: "reject", replyTo: "om_msg", reason: `${reason}\n${RESTART_HINT}` });
+  assert.deepEqual(planThreadMessage(setup({ bare: true }), message(), OWNER), { type: "reject", replyTo: "om_msg", reason: `${reason}\n${restartHint(false)}` });
 });
 
-test("the restart hint names the four agents", () => {
-  assert.match(RESTART_HINT, /\/codex、\/claude、\/pi 或 \/agy/);
+test("the restart hint names the four agents, and asks for a task only where none was kept", () => {
+  assert.match(restartHint(true), /\/codex、\/claude、\/pi 或 \/agy（后面可加补充说明）/);
+  assert.match(restartHint(false), /\/codex、\/claude、\/pi 或 \/agy 加上任务/);
+});
+
+test("only a click on a card is marked as coming from a card", () => {
+  assert.equal(planCardAction(setup(), formClick("好"), OWNER).card, true);
+  assert.equal("card" in planThreadMessage(setup(), message(), OWNER), false);
 });
 
 test("M3: a click without message_id is ignored even if a topic has no latest card", () => {

@@ -59,17 +59,46 @@ test("createTopicChat makes a topic chat with the owner", async () => {
   ]);
 });
 
+const noWait = { sleep: async () => {} };
+
 test("calls retry three times, then throw the last error", async () => {
   const f = fakeRun(fail("one"), fail("two"), ok({ message_id: "om_4" }));
-  assert.equal(await createLark(f.run).replyCard("om_root", {}), "om_4");
+  assert.equal(await createLark(f.run, noWait).replyCard("om_root", {}), "om_4");
   assert.equal(f.calls.length, 3);
   const g = fakeRun(fail("always"));
-  await assert.rejects(createLark(g.run).replyText("om_x", "x"), /always/);
+  await assert.rejects(createLark(g.run, noWait).replyText("om_x", "x"), /always/);
   assert.equal(g.calls.length, 3);
+});
+
+test("a failed call waits before each new try, longer the second time, and not after the last", async () => {
+  const waits = [];
+  const sleep = async (ms) => { waits.push(ms); };
+  await assert.rejects(createLark(fakeRun(fail("always")).run, { sleep }).replyText("om_x", "x"), /always/);
+  assert.equal(waits.length, 2);
+  assert.ok(waits[0] > 0 && waits[0] < waits[1]);
+  waits.length = 0;
+  await createLark(fakeRun(ok({})).run, { sleep }).replyText("om_x", "x");
+  assert.deepEqual(waits, []);
+});
+
+test("an error lark-cli wrote after a timeout note is still read", () => {
+  const stderr = '\n[run] timed out after 30000 ms{\n  "ok": false,\n  "error": { "type": "authentication", "subtype": "dpop_clock_sync_failed", "message": "clock" }\n}';
+  assert.throws(() => parseEnvelope({ code: -1, stdout: "", stderr }), { message: "authentication: dpop_clock_sync_failed: clock" });
 });
 
 test("ownerOpenId reads the user identity from auth status", async () => {
   const status = { code: 0, stdout: JSON.stringify({ identities: { user: { openId: "ou_me" } } }), stderr: "" };
   assert.equal(await createLark(fakeRun(status).run).ownerOpenId(), "ou_me");
   assert.equal(await createLark(fakeRun({ code: 1, stdout: "", stderr: "x" }).run).ownerOpenId(), null);
+});
+
+test("react adds one reaction as the bot, and a refusal is not tried again", async () => {
+  const f = fakeRun(ok({ reaction_id: "r1" }));
+  await createLark(f.run).react("om_x", "OK");
+  assert.deepEqual(f.calls[0].args, [
+    "im", "reactions", "create", "--as", "bot", "--params", '{"message_id":"om_x"}', "--data", '{"reaction_type":{"emoji_type":"OK"}}',
+  ]);
+  const g = fakeRun(fail("no scope"));
+  await assert.rejects(createLark(g.run).react("om_x", "OK"), /no scope/);
+  assert.equal(g.calls.length, 1);
 });

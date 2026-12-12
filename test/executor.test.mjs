@@ -2,6 +2,8 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { createExecutor, idempotencyKey } from "../lib/executor.mjs";
+import { planThreadMessage } from "../lib/actions.mjs";
+import { planCommand } from "../lib/commands.mjs";
 import { LATE_LAUNCH_MS, applyEvent, createModel } from "../lib/policy.mjs";
 
 const blocked = { state: "blocked", app: "claude", msg: "继续吗？", kind: "question" };
@@ -24,6 +26,7 @@ function setup(topic) {
     async replyCard(messageId, card, key) { calls.push(["replyCard", messageId, card.header.template, key]); return `om_card${++n}`; },
     async replyText(messageId, text) { calls.push(["replyText", messageId, text]); },
     async patchCard(messageId, card) { calls.push(["patchCard", messageId, card.header.text_tag_list?.[0].text.content ?? card.header.title.content]); },
+    async react(messageId, emoji) { calls.push(["react", messageId, emoji]); },
   };
   const hc = {
     text: "line",
@@ -37,8 +40,11 @@ function setup(topic) {
     terminal: "devbox/t50",
     async openAgentSpace(spec) { calls.push(["openAgentSpace", spec]); return this.terminal; },
   };
-  const executor = createExecutor({ model, hc, lark, store, herdr, log: (m) => logs.push(m), now: () => NOW });
-  return { executor, model, calls, logs, store, lark, hc, herdr };
+  const scheduled = [];
+  const later = (ms, task) => scheduled.push({ ms, task });
+  const sleep = async (ms) => { calls.push(["sleep", ms]); };
+  const executor = createExecutor({ model, hc, lark, store, herdr, later, sleep, log: (m) => logs.push(m), now: () => NOW });
+  return { executor, model, calls, logs, store, lark, hc, herdr, scheduled };
 }
 
 test("idempotencyKey is safe and short", () => {
@@ -65,7 +71,7 @@ test("the first notify opens a topic, then replies with the status card", async 
   const topic = model.persisted.terminals["devbox/t1s"];
   assert.equal(topic.root_message_id, "om_root1");
   assert.deepEqual(topic.latest_card, {
-    message_id: "om_card2", state: "blocked", msg: "继续吗？", preview: null, status_ms: 5, resolved: false, screen: "line", reply: null,
+    message_id: "om_card2", state: "blocked", msg: "继续吗？", kind: "question", preview: null, status_ms: 5, resolved: false, screen: "line", reply: null,
   });
   assert.ok(store.saves >= 2);
 });
@@ -96,7 +102,7 @@ test("a collapsed card keeps the reminder's answer, which then leaves state.json
   const [id, card] = sent[0];
   assert.equal(id, "om_card");
   assert.equal(card.header.text_tag_list[0].text.content, "已继续");
-  assert.equal(card.body.elements[1].elements[0].content, "改好了，见 PR");
+  assert.equal(card.body.elements[0].elements[0].content, "改好了，见 PR");
   const latest = model.persisted.terminals["devbox/t1s"].latest_card;
   assert.equal("reply" in latest || "screen" in latest, false);
   assert.equal(latest.preview, "改好了");
@@ -133,17 +139,39 @@ test("end posts in the topic and collapses the latest card", async () => {
     latest_card: { message_id: "om_card", state: "done", msg: "好了", status_ms: 5, resolved: false },
   });
   await executor.perform({ type: "end", address: "devbox/t1s" });
-  assert.deepEqual(calls, [
-    ["replyText", "om_root", "devbox/t1s 已结束。"],
-    ["patchCard", "om_card", "已结束"],
-    ["patchCard", "om_root", "myapp / fix"],
+  assert.deepEqual(calls.map((c) => c.slice(0, 2)), [
+    ["patchCard", "om_card"],
+    ["patchCard", "om_root"],
+    ["replyText", "om_root"],
   ]);
+  assert.match(calls.at(-1)[2], /^终端已结束（devbox\/t1s）。/);
+});
+
+test("the latest card loses its buttons even when the end cannot be posted", async () => {
+  const { executor, calls, lark, logs } = setup({
+    root_message_id: "om_root",
+    ended: true,
+    latest_card: { message_id: "om_card", state: "blocked", msg: "q", status_ms: 5, resolved: false },
+  });
+  lark.replyText = async () => { throw new Error("api: down"); };
+  await executor.perform({ type: "end", address: "devbox/t1s" });
+  assert.deepEqual(calls, [["patchCard", "om_card", "已结束"], ["patchCard", "om_root", "myapp / fix"]]);
+  assert.deepEqual(logs, ["end devbox/t1s failed: api: down"]);
+});
+
+test("the end of a topic started from Feishu says its task comes back with a bare command", async () => {
+  const withTask = setup({ root_message_id: "om_root", ended: true, launch: { agent: "codex", prompt: "修 bug" } });
+  await withTask.executor.perform({ type: "end", address: "devbox/t1s" });
+  assert.match(withTask.calls.at(-1)[2], /后面可加补充说明/);
+  const bare = setup({ root_message_id: "om_root", ended: true });
+  await bare.executor.perform({ type: "end", address: "devbox/t1s" });
+  assert.match(bare.calls.at(-1)[2], /加上任务/);
 });
 
 test("end with no open reminder still shows the end on the topic card, once", async () => {
   const { executor, calls } = setup({ root_message_id: "om_root", ended: true });
   await executor.perform({ type: "end", address: "devbox/t1s" });
-  assert.deepEqual(calls, [["replyText", "om_root", "devbox/t1s 已结束。"], ["patchCard", "om_root", "myapp / fix"]]);
+  assert.deepEqual(calls.map((c) => c.slice(0, 2)), [["patchCard", "om_root"], ["replyText", "om_root"]]);
 });
 
 test("the topic card is not changed when the topic starts with someone's command", async () => {
@@ -210,7 +238,7 @@ test("a reminder card that cannot be collapsed still lets the topic card show th
     return patch.call(lark, id, card);
   };
   await executor.perform({ type: "end", address: "devbox/t1s" });
-  assert.deepEqual(calls.at(-1), ["patchCard", "om_root", "myapp / fix"]);
+  assert.deepEqual(calls.filter((c) => c[0] === "patchCard").at(-1), ["patchCard", "om_root", "myapp / fix"]);
   assert.equal(model.persisted.terminals["devbox/t1s"].latest_card.resolved, true);
   assert.deepEqual(logs, ["card of devbox/t1s not updated: too old"]);
 });
@@ -248,16 +276,126 @@ test("the folder the policy keeps is saved, and an ended topic's card still show
   assert.match(roots.at(-1), /^\*\*已结束\*\*\n.*目录<\/font>　devbox &#126;\/myapp/);
 });
 
-test("run sends keys or text and confirms in the thread", async () => {
+test("words typed in the topic are confirmed with a reaction on them, not with a reply", async () => {
   const { executor, calls } = setup();
-  await executor.perform({ type: "run", address: "devbox/t1s", replyTo: "om_click", cmd: { kind: "keys", keys: ["y"] } });
   await executor.perform({ type: "run", address: "devbox/t1s", replyTo: "om_msg", cmd: { kind: "send", text: "继续", force: true } });
-  assert.deepEqual(calls, [
-    ["keys", "devbox/t1s", ["y"]],
-    ["replyText", "om_click", "已发送到 devbox/t1s"],
-    ["send", "devbox/t1s", "继续", true],
-    ["replyText", "om_msg", "已发送到 devbox/t1s"],
+  assert.deepEqual(calls, [["send", "devbox/t1s", "继续", true], ["react", "om_msg", "OK"]]);
+});
+
+test("when the reaction cannot be added the confirmation is a reply", async () => {
+  const { executor, calls, lark } = setup();
+  lark.react = async () => { throw new Error("network: timeout"); };
+  const typed = { type: "run", address: "devbox/t1s", replyTo: "om_msg", cmd: { kind: "send", text: "继续", force: false } };
+  await executor.perform(typed);
+  assert.deepEqual(calls, [["send", "devbox/t1s", "继续", false], ["replyText", "om_msg", "已发送到 devbox/t1s"]]);
+});
+
+test("a bot that may not react is not asked to again", async () => {
+  const { executor, calls, lark, logs } = setup();
+  let tries = 0;
+  lark.react = async () => { tries += 1; throw new Error("permission: Access denied. One of the following scopes is required: [im:message.reactions:write_only]"); };
+  const typed = { type: "run", address: "devbox/t1s", replyTo: "om_msg", cmd: { kind: "send", text: "继续", force: false } };
+  await executor.perform(typed);
+  await executor.perform({ ...typed, replyTo: "om_msg2" });
+  assert.equal(tries, 1);
+  assert.deepEqual(calls.filter((c) => c[0] === "replyText"), [
+    ["replyText", "om_msg", "已发送到 devbox/t1s"], ["replyText", "om_msg2", "已发送到 devbox/t1s"],
   ]);
+  assert.equal(logs.length, 1);
+});
+
+const OPEN_CARD = { message_id: "om_card", state: "blocked", msg: "继续吗？", kind: "question", status_ms: 5, resolved: false, screen: "❯ 1. 是\n  2. 否", reply: null };
+const press = (keys) => ({ type: "run", address: "devbox/t1s", replyTo: "om_card", card: true, cmd: { kind: "keys", keys } });
+const noteOf = (card) => card.body.elements.at(-1).content;
+function patched(lark) {
+  const sent = [];
+  lark.patchCard = async (id, card) => { sent.push([id, card]); };
+  return sent;
+}
+
+test("a key pressed on a card is noted on that card, with nothing posted", async () => {
+  const { executor, model, calls, lark } = setup({ root_message_id: "om_root", latest_card: { ...OPEN_CARD } });
+  const sent = patched(lark);
+  await executor.perform(press(["y", "enter"]));
+  assert.deepEqual(calls, [["keys", "devbox/t1s", ["y", "enter"]]]);
+  assert.equal(sent.length, 1);
+  assert.equal(sent[0][0], "om_card");
+  assert.match(noteOf(sent[0][1]), /已发送　y ⏎ · /);
+  assert.equal(sent[0][1].header.template, "orange");
+  assert.ok(sent[0][1].body.elements.some((e) => e.tag === "form"));
+  assert.deepEqual(model.persisted.terminals["devbox/t1s"].latest_card.sent, [{ text: "y ⏎", at: NOW }]);
+});
+
+test("presses on a card are listed in the order they were made", async () => {
+  const { executor, lark } = setup({ root_message_id: "om_root", latest_card: { ...OPEN_CARD } });
+  const sent = patched(lark);
+  await executor.perform(press(["2"]));
+  await executor.perform(press(["enter"]));
+  assert.match(noteOf(sent.at(-1)[1]), /已发送　2 回车 · /);
+});
+
+test("an arrow key shows the screen as it is after the press; other keys leave the question as asked", async () => {
+  const { executor, model, calls, lark, hc } = setup({ root_message_id: "om_root", latest_card: { ...OPEN_CARD } });
+  const sent = patched(lark);
+  hc.text = "  1. 是\n❯ 2. 否";
+  await executor.perform(press(["down"]));
+  assert.deepEqual(calls.map((c) => c[0]), ["keys", "sleep", "readText"]);
+  assert.equal(model.persisted.terminals["devbox/t1s"].latest_card.screen, "  1. 是\n❯ 2. 否");
+  assert.match(JSON.stringify(sent[0][1]), /❯ 2\. 否/);
+  calls.length = 0;
+  hc.text = "working…";
+  await executor.perform(press(["enter"]));
+  assert.deepEqual(calls.map((c) => c[0]), ["keys"]);
+  assert.equal(model.persisted.terminals["devbox/t1s"].latest_card.screen, "  1. 是\n❯ 2. 否");
+});
+
+test("words sent from a card's box are noted on the card too", async () => {
+  const { executor, calls, lark } = setup({ root_message_id: "om_root", latest_card: { ...OPEN_CARD } });
+  const sent = patched(lark);
+  await executor.perform({ type: "run", address: "devbox/t1s", replyTo: "om_card", card: true, cmd: { kind: "send", text: "换个方案\n先看日志", force: true } });
+  assert.deepEqual(calls, [["send", "devbox/t1s", "换个方案\n先看日志", true]]);
+  assert.match(noteOf(sent[0][1]), /已发送　「换个方案 先看日志」 · /);
+});
+
+test("a permission card is drawn again as one: buttons only", async () => {
+  const { executor, lark } = setup({ root_message_id: "om_root", latest_card: { ...OPEN_CARD, kind: "permission" } });
+  const sent = patched(lark);
+  await executor.perform(press(["1"]));
+  assert.equal(sent[0][1].body.elements.some((e) => e.tag === "form"), false);
+});
+
+test("a card saved before its kind was kept takes it from the agent's status", async () => {
+  const { kind, ...old } = OPEN_CARD;
+  const { executor, model, lark } = setup({ root_message_id: "om_root", latest_card: old });
+  model.live.set("devbox/t1s", { status: { ...blocked, kind: "permission" }, statusMs: 5, where: null, name: null });
+  const sent = patched(lark);
+  await executor.perform(press(["1"]));
+  assert.equal(sent[0][1].body.elements.some((e) => e.tag === "form"), false);
+});
+
+test("when the note cannot be written the press is confirmed with a reply", async () => {
+  const { executor, calls, lark, logs } = setup({ root_message_id: "om_root", latest_card: { ...OPEN_CARD } });
+  lark.patchCard = async () => { throw new Error("too old"); };
+  await executor.perform(press(["y"]));
+  assert.deepEqual(calls, [["keys", "devbox/t1s", ["y"]], ["replyText", "om_card", "已发送到 devbox/t1s"]]);
+  assert.deepEqual(logs, ["card of devbox/t1s not updated: too old"]);
+});
+
+test("what was sent from a card stays on it once it is collapsed, and leaves state.json", async () => {
+  const { executor, model, lark } = setup({ root_message_id: "om_root", latest_card: { ...OPEN_CARD } });
+  const sent = patched(lark);
+  await executor.perform(press(["y", "enter"]));
+  await executor.perform({ type: "resolve", address: "devbox/t1s", label: "已继续", state: "working" });
+  const folded = sent.find(([id, card]) => id === "om_card" && card.header.template === "grey")[1];
+  assert.match(noteOf(folded), /已发送　y ⏎ · /);
+  assert.equal("sent" in model.persisted.terminals["devbox/t1s"].latest_card, false);
+});
+
+test("a newer reminder collapses the earlier card with what was sent from it", async () => {
+  const { executor, lark } = setup({ root_message_id: "om_root", latest_card: { ...OPEN_CARD, sent: [{ text: "y ⏎", at: NOW }] } });
+  const sent = patched(lark);
+  await executor.perform({ type: "notify", address: "devbox/t1s", status: done, statusMs: 6 });
+  assert.match(noteOf(sent.find(([id]) => id === "om_card")[1]), /已发送　y ⏎ · /);
 });
 
 test("a failed hc call is reported back in the thread", async () => {
@@ -287,7 +425,67 @@ test("Feishu errors are logged, not thrown", async () => {
   const { executor, logs, lark } = setup({ root_message_id: "om_root" });
   lark.replyCard = async () => { throw new Error("api: down"); };
   await executor.perform({ type: "notify", address: "devbox/t1s", status: blocked, statusMs: 5 });
-  assert.deepEqual(logs, ["notify devbox/t1s failed: api: down"]);
+  assert.deepEqual(logs, ["notify devbox/t1s failed: api: down; trying again in 30 s"]);
+});
+
+const stillBlocked = (model) => model.live.set("devbox/t1s", { status: blocked, statusMs: 5, where: null, name: null });
+
+test("a reminder that could not be sent is sent again later", async () => {
+  const { executor, model, calls, lark, scheduled } = setup({ root_message_id: "om_root" });
+  stillBlocked(model);
+  const replyCard = lark.replyCard;
+  lark.replyCard = async () => { throw new Error("api: down"); };
+  await executor.perform({ type: "notify", address: "devbox/t1s", status: blocked, statusMs: 5 });
+  assert.equal(scheduled.length, 1);
+  assert.equal(model.persisted.terminals["devbox/t1s"].latest_card, null);
+
+  lark.replyCard = replyCard;
+  await scheduled[0].task();
+  assert.deepEqual(calls.filter((c) => c[0] === "replyCard"), [["replyCard", "om_root", "orange", "hb-st-devbox_t1s-5"]]);
+  const topic = model.persisted.terminals["devbox/t1s"];
+  assert.equal(topic.latest_card.status_ms, 5);
+  assert.equal(topic.notified_status_ms, 5);
+  assert.equal(scheduled.length, 1);
+});
+
+test("a reminder that could not be sent does not count as sent, so a restart's snapshot sends it", async () => {
+  const { executor, model, lark } = setup({ root_message_id: "om_root" });
+  lark.replyCard = async () => { throw new Error("api: down"); };
+  await executor.perform({ type: "notify", address: "devbox/t1s", status: blocked, statusMs: 5 });
+  assert.equal(model.persisted.terminals["devbox/t1s"].notified_status_ms, null);
+  const actions = applyEvent(model, { kind: "snapshot", seq: 1, terminals: [{ address: "devbox/t1s", live: true, status: blocked, statusMs: 5 }] });
+  assert.deepEqual(actions.filter((a) => a.type === "notify").map((a) => a.statusMs), [5]);
+});
+
+test("a failed reminder is dropped once the agent has moved on, or once it got out another way", async () => {
+  const moved = setup({ root_message_id: "om_root" });
+  moved.lark.replyCard = async () => { throw new Error("api: down"); };
+  await moved.executor.perform({ type: "notify", address: "devbox/t1s", status: blocked, statusMs: 5 });
+  moved.model.live.set("devbox/t1s", { status: { state: "working", app: "claude", msg: "", kind: null }, statusMs: 9, where: null, name: null });
+  moved.calls.length = 0;
+  await moved.scheduled[0].task();
+  assert.deepEqual(moved.calls, []);
+  assert.equal(moved.scheduled.length, 1);
+
+  const sent = setup({ root_message_id: "om_root" });
+  stillBlocked(sent.model);
+  sent.lark.replyCard = async () => { throw new Error("api: down"); };
+  await sent.executor.perform({ type: "notify", address: "devbox/t1s", status: blocked, statusMs: 5 });
+  sent.model.persisted.terminals["devbox/t1s"].latest_card = { message_id: "om_other", state: "blocked", msg: "继续吗？", status_ms: 5, resolved: false };
+  sent.calls.length = 0;
+  await sent.scheduled[0].task();
+  assert.deepEqual(sent.calls, []);
+});
+
+test("a reminder is tried three more times, each after a longer wait, and then given up", async () => {
+  const { executor, model, lark, logs, scheduled } = setup({ root_message_id: "om_root" });
+  stillBlocked(model);
+  lark.replyCard = async () => { throw new Error("api: down"); };
+  await executor.perform({ type: "notify", address: "devbox/t1s", status: blocked, statusMs: 5 });
+  for (let i = 0; i < 3; i++) await scheduled[i].task();
+  assert.equal(scheduled.length, 3);
+  assert.ok(scheduled[0].ms < scheduled[1].ms && scheduled[1].ms < scheduled[2].ms);
+  assert.match(logs.at(-1), /giving up$/);
 });
 
 const spawn = (extra = {}) => ({
@@ -308,6 +506,28 @@ test("spawn opens a space, makes the command message the agent's topic, and conf
     launch: { project: "myapp", agent: "codex", machine: "devbox", folder: "~/code/myapp", prompt: "修 bug" },
   });
   assert.ok(store.saves >= 2);
+});
+
+test("a command posted inside a thread makes the thread, not the reply, the agent's topic", async () => {
+  const { executor, model, calls } = setup();
+  await executor.perform(spawn({ replyTo: "om_retry", root: "om_thread" }));
+  assert.equal(model.persisted.terminals["devbox/t50"].root_message_id, "om_thread");
+  assert.equal(calls.at(-1)[1], "om_retry");
+});
+
+test("after a command retried inside its thread starts an agent, words typed in that thread reach it", async () => {
+  const { executor, model, calls } = setup();
+  const catalog = { projects: { myapp: { machine: "devbox", folder: "~/code/myapp" } }, default: null };
+  const typed = (id, content) => ({
+    message_id: id, chat_id: "oc_chat", chat_type: "group", sender_id: "ou_me", message_type: "text", content, mentions: [], root_id: "om_thread",
+  });
+  await executor.perform(planCommand(model, typed("om_retry", "/codex myapp 修 bug"), "ou_me", catalog));
+  model.live.set("devbox/t50", { status: { state: "working", app: "codex", msg: "", kind: null }, statusMs: 9, where: null, name: null });
+  const next = planThreadMessage(model, typed("om_more", "先看日志"), "ou_me");
+  assert.equal(next.type, "run");
+  assert.equal(next.address, "devbox/t50");
+  await executor.perform(next);
+  assert.deepEqual(calls.find((c) => c[0] === "send"), ["send", "devbox/t50", "先看日志", false]);
 });
 
 test("a local spawn says 本机", async () => {

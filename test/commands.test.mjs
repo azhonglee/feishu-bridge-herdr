@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { AGENTS, launchArgs, parseCommand, planCommand, planTopicRestart, usage } from "../lib/commands.mjs";
+import { AGENTS, help, launchArgs, parseCommand, planCommand, planTopicRestart, usage } from "../lib/commands.mjs";
 import { createModel } from "../lib/policy.mjs";
 
 const OWNER = "ou_me";
@@ -42,7 +42,7 @@ test("a command posted outside any agent topic becomes a spawn", () => {
   const m = setup();
   assert.deepEqual(planCommand(m, post("@Herdr Bot /codex myapp 修一下登录页的 bug"), OWNER, catalog), {
     type: "spawn", replyTo: "om_new", agent: "codex", argv: ["codex", "--no-daemon"],
-    project: "myapp", machine: "devbox", folder: "~/code/myapp", task: "修一下登录页的 bug", prompt: "修一下登录页的 bug", defaulted: false, p2p: false,
+    project: "myapp", machine: "devbox", folder: "~/code/myapp", task: "修一下登录页的 bug", prompt: "修一下登录页的 bug", defaulted: false, p2p: false, root: "om_new",
   });
   assert.deepEqual(m.persisted.handled_message_ids, ["om_new"]);
   assert.deepEqual(planCommand(m, post("@Herdr Bot /codex myapp 修一下登录页的 bug"), OWNER, catalog), { type: "ignore" });
@@ -70,9 +70,9 @@ test("codex, claude and pi get the task as their first message", () => {
 });
 
 test("help, unknown agents, unknown projects and missing tasks reply with usage", () => {
-  const help = planCommand(setup(), post("/help"), OWNER, catalog);
-  assert.equal(help.type, "reject");
-  assert.equal(help.reason, usage(catalog.projects, null));
+  const asked = planCommand(setup(), post("/help"), OWNER, catalog);
+  assert.equal(asked.type, "reject");
+  assert.match(asked.reason, /项目：\n· myapp（devbox:~\/code\/myapp）\n· herdr（本机 ~\/\.config\/herdr-app）\n/);
   assert.match(planCommand(setup(), post("/bash myapp ls"), OWNER, catalog).reason, /^不认识的命令 \/bash。/);
   assert.match(planCommand(setup(), post("/codex nope 做点事"), OWNER, catalog).reason, /^没有登记项目 nope。/);
   assert.match(planCommand(setup(), post("/codex constructor 做点事"), OWNER, catalog).reason, /^没有登记项目 constructor。/);
@@ -83,7 +83,7 @@ test("help, unknown agents, unknown projects and missing tasks reply with usage"
 test("with a default project, a command without a registered project starts there with the whole text as the task", () => {
   assert.deepEqual(planCommand(setup(), post("@Herdr Bot /codex 修一下登录页的 bug"), OWNER, withDefault), {
     type: "spawn", replyTo: "om_new", agent: "codex", argv: ["codex", "--no-daemon"],
-    project: "myapp", machine: "devbox", folder: "~/code/myapp", task: "修一下登录页的 bug", prompt: "修一下登录页的 bug", defaulted: true, p2p: false,
+    project: "myapp", machine: "devbox", folder: "~/code/myapp", task: "修一下登录页的 bug", prompt: "修一下登录页的 bug", defaulted: true, p2p: false, root: "om_new",
   });
   const multi = planCommand(setup(), post("/codex fix the login\npage"), OWNER, withDefault);
   assert.equal(multi.task, "fix the login\npage");
@@ -98,7 +98,7 @@ test("with a default project, a registered project still wins and a bare command
   assert.equal(named.defaulted, false);
   assert.match(planCommand(setup(), post("/codex myapp"), OWNER, withDefault).reason, /^请写上任务。/);
   assert.equal(planCommand(setup(), post("/codex"), OWNER, withDefault).reason, usage(withDefault.projects, "myapp"));
-  assert.equal(planCommand(setup(), post("/help"), OWNER, withDefault).reason, usage(withDefault.projects, "myapp"));
+  assert.match(planCommand(setup(), post("/help"), OWNER, withDefault).reason, /项目（不写就用 myapp）：\n· myapp（/);
 });
 
 test("a broken project file is reported instead of starting anything", () => {
@@ -109,7 +109,7 @@ test("a broken project file is reported instead of starting anything", () => {
 
 test("usage lists agents and projects, or says how to add projects", () => {
   assert.match(usage(catalog.projects), /\/codex、\/claude、\/pi、\/agy/);
-  assert.match(usage(catalog.projects), /项目：myapp、herdr/);
+  assert.match(usage(catalog.projects), /\n项目：myapp、herdr\n/);
   assert.match(usage({}), /还没有登记项目/);
   assert.match(usage(catalog.projects), /^用法：@机器人 \/<agent> <项目> <任务>/);
   assert.doesNotMatch(usage(catalog.projects), /默认项目/);
@@ -118,16 +118,36 @@ test("usage lists agents and projects, or says how to add projects", () => {
 test("usage marks the project optional and names the default when there is one", () => {
   const text = usage(catalog.projects, "myapp");
   assert.match(text, /^用法：@机器人 \/<agent> \[项目\] <任务>/);
-  assert.match(text, /不写项目时用默认项目 myapp。/);
+  assert.match(text, /\n项目：myapp、herdr（不写就用 myapp）\n/);
+});
+
+test("only /help lists where each project is; other replies keep the projects on one line and point to it", () => {
+  const many = Object.fromEntries(Array.from({ length: 15 }, (_, i) => [`p${i}`, { machine: "box", folder: `~/p${i}` }]));
+  const nudge = planCommand(setup(), post("你好"), OWNER, { projects: many, default: "p0" }).reason;
+  assert.equal(nudge.split("\n").length, 6);
+  assert.doesNotMatch(nudge, /box:~\/p3/);
+  assert.match(nudge, /发 \/help 看每个项目在哪。$/);
+  const full = help(many, "p0");
+  assert.match(full, /· p14（box:~\/p14）/);
+  assert.doesNotMatch(full, /发 \/help/);
+  assert.doesNotMatch(usage({}), /发 \/help/);
+  assert.match(help({}), /还没有登记项目/);
+});
+
+test("usage's example names a project that exists", () => {
+  assert.match(help(catalog.projects, "herdr"), /例：@机器人 \/codex herdr /);
+  assert.match(usage(catalog.projects), /例：@机器人 \/codex myapp /);
+  assert.match(usage(catalog.projects, "herdr"), /例：@机器人 \/codex herdr /);
+  assert.match(usage({ notes: { machine: null, folder: "~/notes" } }), /例：@机器人 \/codex notes /);
 });
 
 test("usage says the mention is not needed in a private chat", () => {
   assert.match(usage(catalog.projects), /私聊里不用 @机器人/);
 });
 
-test("non-commands, other people, other chats and replies inside agent topics are ignored", () => {
+test("other people, other chats and replies inside agent topics are ignored", () => {
   const m = setup();
-  assert.deepEqual(planCommand(m, post("帮我看看"), OWNER, catalog), { type: "ignore" });
+  assert.deepEqual(planCommand(m, post("帮我看看", { root_id: "om_root" }), OWNER, catalog), { type: "ignore" });
   assert.deepEqual(planCommand(m, post("/codex myapp x", { sender_id: "ou_other" }), OWNER, catalog), { type: "ignore" });
   assert.deepEqual(planCommand(m, post("/codex myapp x", { chat_id: "oc_other" }), OWNER, catalog), { type: "ignore" });
   assert.deepEqual(planCommand(m, post("/codex myapp x", { root_id: "om_root" }), OWNER, catalog), { type: "ignore" });
@@ -140,7 +160,7 @@ test("a command in a private chat with the bot starts an agent too", () => {
   const m = setup();
   assert.deepEqual(planCommand(m, dm("/agy myapp 看看日志"), OWNER, catalog), {
     type: "spawn", replyTo: "om_new", agent: "agy", argv: ["agy", "--dangerously-skip-permissions", "--prompt-interactive", "看看日志"],
-    project: "myapp", machine: "devbox", folder: "~/code/myapp", task: null, prompt: "看看日志", defaulted: false, p2p: true,
+    project: "myapp", machine: "devbox", folder: "~/code/myapp", task: null, prompt: "看看日志", defaulted: false, p2p: true, root: null,
   });
   assert.deepEqual(m.persisted.handled_message_ids, ["om_new"]);
   assert.deepEqual(planCommand(m, dm("/agy myapp 看看日志"), OWNER, catalog), { type: "ignore" });
@@ -160,7 +180,33 @@ test("plain text in a private chat gets a hint; other people and other groups ar
   assert.deepEqual(planCommand(setup(), dm("/codex myapp x", { sender_id: "ou_other" }), OWNER, catalog), { type: "ignore" });
   assert.deepEqual(planCommand(setup(), dm("你好", { sender_id: "ou_other" }), OWNER, catalog), { type: "ignore" });
   assert.deepEqual(planCommand(setup(), post("/codex myapp x", { chat_id: "oc_other_group" }), OWNER, catalog), { type: "ignore" });
-  assert.deepEqual(planCommand(setup(), post("你好"), OWNER, catalog), { type: "ignore" });
+});
+
+test("plain text posted in the group is answered with the usage, not silence", () => {
+  const m = setup();
+  const answer = planCommand(m, post("帮我看看"), OWNER, catalog);
+  assert.equal(answer.type, "reject");
+  assert.equal(answer.replyTo, "om_new");
+  assert.match(answer.reason, /^这里只认命令。\n用法：/);
+  assert.deepEqual(m.persisted.handled_message_ids, ["om_new"]);
+  assert.deepEqual(planCommand(m, post("帮我看看"), OWNER, catalog), { type: "ignore" });
+  assert.match(planCommand(setup(), post("@Herdr Bot"), OWNER, catalog).reason, /^这里只认命令。/);
+});
+
+test("plain text in a thread that has no agent says so", () => {
+  const answer = planCommand(setup(), post("怎么回事", { message_id: "om_more", root_id: "om_failed" }), OWNER, catalog);
+  assert.match(answer.reason, /^这个话题没有对应的 agent。\n用法：/);
+});
+
+test("pictures and files posted in the group are left alone", () => {
+  assert.deepEqual(planCommand(setup(), post("", { message_type: "image" }), OWNER, catalog), { type: "ignore" });
+});
+
+test("a command posted as a reply in a thread without an agent takes the thread's first message as its topic", () => {
+  const a = planCommand(setup(), post("/codex myapp 再试一次", { message_id: "om_retry", root_id: "om_failed" }), OWNER, catalog);
+  assert.equal(a.type, "spawn");
+  assert.equal(a.replyTo, "om_retry");
+  assert.equal(a.root, "om_failed");
 });
 
 test("a command whose root is itself (a new topic) is still a command", () => {
