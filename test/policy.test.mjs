@@ -256,8 +256,14 @@ test("missed clears live terminals; null and ignore events do nothing", () => {
 
 test("a topic is called by its conversation's name when Herdr shows one", () => {
   assert.deepEqual(topicTitle({ where: "myapp / 9 · 修复登录页的 bug", cwd: "/home/me/myapp" }, "antigravity"), {
-    title: "修复登录页的 bug", detail: "antigravity · myapp / 9",
+    title: "修复登录页的 bug", detail: "agy · myapp / 9",
   });
+});
+
+test("agy goes by the name it is started with, whatever it reports to Herdr", () => {
+  assert.deepEqual(topicTitle({ where: "ma / 4 · antigravity", cwd: "/x" }, "antigravity"), { title: "ma / 4 · agy", detail: null });
+  assert.deepEqual(topicTitle({ where: "ma / 4 · agy", cwd: "/x" }, "antigravity"), { title: "ma / 4 · agy", detail: null });
+  assert.deepEqual(topicTitle({ where: null, name: null }, "antigravity"), { title: "agy", detail: null });
 });
 
 test("a pane named after the agent's folder or the agent is not a name: place and agent instead", () => {

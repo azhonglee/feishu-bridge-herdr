@@ -53,3 +53,14 @@ test("log never throws when the file cannot be written", () => {
 test("the default limit is 5 MB", () => {
   assert.equal(MAX_LOG_BYTES, 5 * 1024 * 1024);
 });
+
+test("a message with line breaks is written on one line", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "fb-log-"));
+  const file = join(dir, "bridge.log");
+  const echoed = [];
+  const log = createLog(file, { echo: (l) => echoed.push(l), now: fixedNow });
+  log("notify t1 failed: {\n  \"ok\": false\r\n}");
+  assert.equal(await readFile(file, "utf8"), '2026-12-10T00:00:00.000Z notify t1 failed: {\\n  "ok": false\\n}\n');
+  assert.equal(echoed.length, 1);
+  assert.equal(echoed[0].includes("\n"), false);
+});
