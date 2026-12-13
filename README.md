@@ -28,7 +28,7 @@ cd feishu-bridge-herdr
 sh start.sh
 ```
 
-桥跑在名为 `feishu-bridge` 的 hc 终端里，崩溃后 5 秒自动重启。Mac 重启后要再运行一次 `start.sh`。停止：`hc kill feishu-bridge`。
+桥跑在名为 `feishu-bridge` 的 hc 终端里，崩溃后 5 秒自动重启。`start.sh` 从哪个目录执行都行，终端的工作目录总是仓库根目录。Mac 重启后要再运行一次 `start.sh`。停止：`hc kill feishu-bridge`。
 
 第一次启动时，机器人会建一个话题群“Herdr Agents”并把你拉进去。
 
