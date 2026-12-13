@@ -27,7 +27,7 @@
   hc run --bg --outlive-parent --no-parent --name feishu-bridge -- sh <目录>/run.sh
   ```
 
-  所以桥在 Herdr 里看得见。`run.sh` 在一个循环里跑 `node bridge.mjs`，进程崩溃后 5 秒重启。
+  所以桥在 Herdr 里看得见。`start.sh` 先切到仓库目录再执行它，终端的工作目录就总是仓库根目录，不随调用它的位置变：从一个之后被删掉的目录（比如某个工作树）启动的话，桥会起不了 `hc` 和 `lark-cli`。`run.sh` 在一个循环里跑 `node bridge.mjs`，进程崩溃后 5 秒重启。
 - 不用 hc 的 `--keep`：没有 OSC 7577 恢复命令时，它恢复出来的是一个 shell，不是桥；而实现 7577 需要签名令牌，不值得。Mac 重启后要重新运行 `start.sh`。
 - 运行状态和日志放在 `~/.local/state/herdr-feishu-bridge/`：`state.json` 和 `bridge.log`。可以用环境变量 `FEISHU_BRIDGE_STATE_DIR` 换目录。
 - 我的 open_id 启动时从 `lark-cli auth status` 读取，也可以用环境变量 `FEISHU_BRIDGE_OWNER` 指定。读不到就拒绝启动。
