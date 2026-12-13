@@ -8,8 +8,9 @@ import { planCommand, planTopicRestart } from "./lib/commands.mjs";
 import { createExecutor } from "./lib/executor.mjs";
 import { createHc } from "./lib/hc.mjs";
 import { parseHcLine } from "./lib/hc-events.mjs";
+import { chatName } from "./lib/here.mjs";
 import { createHerdr } from "./lib/herdr.mjs";
-import { createLark } from "./lib/lark.mjs";
+import { bridgeProfile, createLark, withProfile } from "./lib/lark.mjs";
 import { createLog } from "./lib/log.mjs";
 import { applyEvent, createModel, pruneTopics } from "./lib/policy.mjs";
 import { loadProjects } from "./lib/projects.mjs";
@@ -17,7 +18,6 @@ import { run } from "./lib/run.mjs";
 import { createStore } from "./lib/store.mjs";
 import { supervise } from "./lib/supervise.mjs";
 
-const CHAT_NAME = "Herdr Agents";
 const EX_CONFIG = 78;
 const PRUNE_EVERY_MS = 24 * 60 * 60 * 1000;
 
@@ -26,18 +26,21 @@ async function main() {
   mkdirSync(store.dir, { recursive: true });
   const log = createLog(join(store.dir, "bridge.log"));
 
-  const lark = createLark(run);
+  // The Feishu app: the bridge's own lark-cli profile where this computer keeps one (its default
+  // app is then another program's), else lark-cli's default.
+  const profile = await bridgeProfile(run, process.env.FEISHU_BRIDGE_LARK_PROFILE || null);
+  const lark = createLark(run, { profile });
   const hc = createHc(run);
   const owner = process.env.FEISHU_BRIDGE_OWNER || (await lark.ownerOpenId());
   if (!owner) {
-    log("cannot find your open_id: run `lark-cli auth login` or set FEISHU_BRIDGE_OWNER");
+    log(`cannot find your open_id: run \`lark-cli ${withProfile(profile, ["auth", "login"]).join(" ")}\` or set FEISHU_BRIDGE_OWNER`);
     process.exit(EX_CONFIG);
   }
 
   const model = createModel(await store.load());
   if (!model.persisted.chat_id) {
     try {
-      model.persisted.chat_id = await lark.createTopicChat(CHAT_NAME, owner);
+      model.persisted.chat_id = await lark.createTopicChat(chatName(), owner);
     } catch (err) {
       log(`cannot create the Feishu topic chat: ${err?.message || err}; fix it and run start.sh again`);
       process.exit(EX_CONFIG);
@@ -95,14 +98,14 @@ async function main() {
     supervise({
       name: "card-actions",
       cmd: "lark-cli",
-      args: ["event", "consume", "card.action.trigger", "--as", "bot"],
+      args: withProfile(profile, ["event", "consume", "card.action.trigger", "--as", "bot"]),
       log,
       onLine: (line) => enqueue(() => executor.perform(planCardAction(model, parseJson(line), owner))),
     }),
     supervise({
       name: "messages",
       cmd: "lark-cli",
-      args: ["event", "consume", "im.message.receive_v1", "--as", "bot"],
+      args: withProfile(profile, ["event", "consume", "im.message.receive_v1", "--as", "bot"]),
       log,
       onLine: (line) => enqueue(() => onMessage(parseJson(line))),
     }),
@@ -115,7 +118,7 @@ async function main() {
   };
   process.on("SIGTERM", () => shutdown("SIGTERM"));
   process.on("SIGINT", () => shutdown("SIGINT"));
-  log(`feishu-bridge running; chat ${model.persisted.chat_id}`);
+  log(`feishu-bridge running; chat ${model.persisted.chat_id}; Feishu app: ${profile ? `lark-cli profile ${profile}` : "lark-cli's default"}`);
 }
 
 main().catch((err) => {

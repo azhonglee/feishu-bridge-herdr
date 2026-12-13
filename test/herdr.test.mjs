@@ -1,6 +1,10 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { createHerdr } from "../lib/herdr.mjs";
+import { spawnSync } from "node:child_process";
+import { mkdtempSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { LAUNCHER, createHerdr } from "../lib/herdr.mjs";
 
 const OPENED = { code: 0, stdout: '{ "space": "sp1", "tab": "tb1", "terminal": "devbox/t50" }\n', stderr: "" };
 const DEVBOX_HOME = { code: 0, stdout: "/home/me", stderr: "" };
@@ -71,7 +75,6 @@ test("errors from herdr-app are thrown with its message", async () => {
   const fail = (opened) => createHerdr(fakeRun({ opened }).run, { localHome: "/Users/me" }).openAgentSpace(local);
   await assert.rejects(fail({ code: 1, stdout: '{ "error": "no window" }', stderr: "" }), /no window/);
   await assert.rejects(fail({ code: 0, stdout: "{}", stderr: "" }), /herdr-app did not return a terminal/);
-  await assert.rejects(fail({ code: -1, stdout: "", stderr: "spawn herdr-app ENOENT" }), /ENOENT/);
 });
 
 test("a window that answers too late may still open the space: the error says what to look for", async () => {
@@ -93,4 +96,79 @@ test("other herdr-app errors are not late", async () => {
   const f = fakeRun({ opened: { code: 1, stdout: '{ "error": "no window" }', stderr: "" } });
   const err = await createHerdr(f.run).openAgentSpace(space).catch((e) => e);
   assert.equal(err.late, undefined);
+});
+
+// A computer with no Herdr window (herdr-app is not installed): `herdr-app` cannot be started, and
+// `hc run` answers with the new terminal's record, as hc 0.1.23 prints it.
+const NO_APP = { code: -1, stdout: "", stderr: "Error: spawn herdr-app ENOENT" };
+const started = (address, cwd) => ({ code: 0, stdout: `${JSON.stringify({ address, agent: "sh", cwd, state: "live", turn: 0 })}\n`, stderr: "" });
+
+function windowless(ran = started("t9", "/Users/me/code/myapp")) {
+  const calls = [];
+  const run = async (cmd, args, opts = {}) => {
+    calls.push({ cmd, args, opts });
+    if (cmd === "herdr-app") return NO_APP;
+    return args[0] === "run" ? ran : DEVBOX_HOME;
+  };
+  // The `hc run` call, split at "--": hc's own options, then the command it starts.
+  const hcRun = () => {
+    const { args } = calls.find((c) => c.cmd === "hc" && c.args[0] === "run");
+    return { options: args.slice(0, args.indexOf("--")), command: args.slice(args.indexOf("--") + 1) };
+  };
+  return { run, calls, hcRun };
+}
+
+test("where there is no Herdr window, the agent starts in an hc terminal that does not end with the bridge", async () => {
+  const f = windowless();
+  const address = await createHerdr(f.run, { localHome: "/Users/me" }).openAgentSpace({ ...space, machine: null });
+  assert.equal(address, "t9");
+  assert.deepEqual(f.hcRun().options, ["run", "--bg", "--no-parent", "--json", "--cwd", "/Users/me/code/myapp"]);
+  assert.deepEqual(f.hcRun().command.slice(-3), ["codex", "--no-daemon", "--help 修 bug"]);
+});
+
+test("without a window, an agent on another machine starts there, in that machine's folder", async () => {
+  const f = windowless(started("devbox/t9", "/home/me/code/myapp"));
+  assert.equal(await createHerdr(f.run).openAgentSpace(space), "devbox/t9");
+  assert.deepEqual(f.hcRun().options, ["run", "--bg", "--no-parent", "--json", "--cwd", "/home/me/code/myapp", "--on", "devbox"]);
+});
+
+test("without a window, an agent whose task is already in argv starts with that argv alone", async () => {
+  const f = windowless();
+  const argv = ["agy", "--dangerously-skip-permissions", "--prompt-interactive", "修 bug"];
+  await createHerdr(f.run, { localHome: "/Users/me" }).openAgentSpace({ ...space, machine: null, argv, task: null });
+  assert.deepEqual(f.hcRun().command.slice(-4), argv);
+});
+
+test("without a window, a start hc refuses is an error with hc's reason, and nothing to wait for", async () => {
+  const refused = { code: 1, stdout: "", stderr: '{"error":{"hint":"check the program name and cwd","kind":"spawn_failed","message":"cannot start \\"sh\\": No such file or directory (os error 2)"}}' };
+  const err = await createHerdr(windowless(refused).run, { localHome: "/Users/me" }).openAgentSpace({ ...space, machine: null }).catch((e) => e);
+  assert.match(err.message, /spawn_failed: cannot start "sh"/);
+  assert.equal(err.late, undefined);
+});
+
+test("without a window, a start that names no terminal is an error", async () => {
+  const f = windowless({ code: 0, stdout: "{}\n", stderr: "" });
+  await assert.rejects(createHerdr(f.run, { localHome: "/Users/me" }).openAgentSpace({ ...space, machine: null }), /hc run did not return a terminal/);
+});
+
+// The launcher is the command `hc run` starts; here it runs for real, with a home folder of its own.
+function launch(argv, { shell = "/bin/sh", profile = "" } = {}) {
+  const home = mkdtempSync(join(tmpdir(), "fb-home-"));
+  writeFileSync(join(home, ".profile"), profile);
+  return spawnSync("sh", ["-c", LAUNCHER, "sh", ...argv], { encoding: "utf8", env: { PATH: process.env.PATH, HOME: home, SHELL: shell } });
+}
+
+test("the launcher hands the agent its arguments as they are: a task is never read as shell", () => {
+  const r = launch(["printf", "%s|", "--help 修 bug", "a b", "$HOME; echo no", "it's"]);
+  assert.equal(r.stdout, "--help 修 bug|a b|$HOME; echo no|it's|");
+});
+
+test("the launcher starts the agent from the user's login shell, so it has what their profile sets", () => {
+  const r = launch(["sh", "-c", 'printf %s "$FB_FROM_PROFILE"'], { profile: "export FB_FROM_PROFILE=yes\n" });
+  assert.equal(r.stdout, "yes");
+});
+
+test("the launcher starts the agent directly when it does not know the user's shell", () => {
+  const r = launch(["printf", "%s|", "a b"], { shell: "/opt/odd/nu" });
+  assert.equal(r.stdout, "a b|");
 });

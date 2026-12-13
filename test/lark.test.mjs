@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { createLark, parseEnvelope } from "../lib/lark.mjs";
+import { bridgeProfile, createLark, parseEnvelope, withProfile } from "../lib/lark.mjs";
 
 const ok = (data) => ({ code: 0, stdout: JSON.stringify({ ok: true, identity: "bot", data }), stderr: "" });
 const fail = (message) => ({ code: 1, stdout: "", stderr: JSON.stringify({ ok: false, error: { type: "api", message } }) });
@@ -101,4 +101,40 @@ test("react adds one reaction as the bot, and a refusal is not tried again", asy
   const g = fakeRun(fail("no scope"));
   await assert.rejects(createLark(g.run).react("om_x", "OK"), /no scope/);
   assert.equal(g.calls.length, 1);
+});
+
+test("with a profile, every kind of call names it before the command", async () => {
+  const f = fakeRun(ok({ message_id: "om_1" }));
+  const lark = createLark(f.run, { profile: "herdr-bridge" });
+  await lark.sendCard("oc_chat", { schema: "2.0" });
+  await lark.react("om_x", "OK");
+  await lark.ownerOpenId();
+  assert.deepEqual(f.calls[0].args.slice(0, 4), ["--profile", "herdr-bridge", "im", "+messages-send"]);
+  assert.deepEqual(f.calls[1].args.slice(0, 5), ["--profile", "herdr-bridge", "im", "reactions", "create"]);
+  assert.deepEqual(f.calls[2].args, ["--profile", "herdr-bridge", "auth", "status"]);
+});
+
+const profiles = (...names) => ({ code: 0, stdout: JSON.stringify(names.map((name) => ({ name, appId: `cli_${name}`, active: name === names[0] }))), stderr: "" });
+
+test("the bridge's own profile is used when this computer has one, the default otherwise", async () => {
+  const f = fakeRun(profiles("cli_avatar", "herdr-bridge"));
+  assert.equal(await bridgeProfile(f.run), "herdr-bridge");
+  assert.deepEqual(f.calls[0].args, ["profile", "list"]);
+  assert.equal(await bridgeProfile(fakeRun(profiles("cli_avatar")).run), null);
+});
+
+test("a profile named in the environment is used as given, without asking lark-cli", async () => {
+  const f = fakeRun(profiles("cli_avatar", "herdr-bridge"));
+  assert.equal(await bridgeProfile(f.run, "other"), "other");
+  assert.equal(f.calls.length, 0);
+});
+
+test("profiles that cannot be listed mean the default profile", async () => {
+  assert.equal(await bridgeProfile(fakeRun({ code: 1, stdout: "", stderr: "boom" }).run), null);
+  assert.equal(await bridgeProfile(fakeRun({ code: 0, stdout: "not json", stderr: "" }).run), null);
+});
+
+test("withProfile puts the profile before a command's arguments, and leaves them alone without one", () => {
+  assert.deepEqual(withProfile("herdr-bridge", ["event", "consume", "x"]), ["--profile", "herdr-bridge", "event", "consume", "x"]);
+  assert.deepEqual(withProfile(null, ["event", "consume", "x"]), ["event", "consume", "x"]);
 });

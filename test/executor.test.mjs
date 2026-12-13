@@ -537,6 +537,31 @@ test("a local spawn says 本机", async () => {
   assert.equal(calls[1][2], "已在本机 ~/.config/herdr-app 启动 pi（t50），之后的提醒会发在这个话题里。");
 });
 
+// Runs `body` as a bridge started with a machine name (start.sh --name).
+async function asMachine(name, body) {
+  process.env.FEISHU_BRIDGE_MACHINE = name;
+  try {
+    return await body();
+  } finally {
+    delete process.env.FEISHU_BRIDGE_MACHINE;
+  }
+}
+
+test("a named bridge confirms a start on its own machine with the place and address the other computer uses", () => asMachine("sgbox", async () => {
+  const { executor, calls, herdr } = setup();
+  herdr.terminal = "t50";
+  await executor.perform(spawn({ agent: "pi", argv: ["pi"], project: "herdr", machine: null, folder: "~/code/herdr" }));
+  assert.equal(calls[1][2], "已在 sgbox:~/code/herdr 启动 pi（sgbox/t50），之后的提醒会发在这个话题里。");
+}));
+
+test("a named bridge confirms words sent to its own terminal with the address the other computer uses", () => asMachine("sgbox", async () => {
+  const { executor, calls, lark, model } = setup();
+  model.persisted.terminals.t9 = { root_message_id: "om_local", title: "herdr", notified_status_ms: null, latest_card: null, ended: false };
+  lark.react = async () => { throw new Error("network: timeout"); };
+  await executor.perform({ type: "run", address: "t9", replyTo: "om_msg", cmd: { kind: "send", text: "继续", force: false } });
+  assert.deepEqual(calls, [["send", "t9", "继续", false], ["replyText", "om_msg", "已发送到 sgbox/t9"]]);
+}));
+
 test("a spawn in the default project says so", async () => {
   const { executor, calls } = setup();
   await executor.perform(spawn({ defaulted: true }));
@@ -804,4 +829,63 @@ test("codex and agy done cards carry the answer from their own session records",
   await executor.perform({ type: "notify", address: "devbox/t1s", status: { state: "done", app: "antigravity", msg: "结论：配置还没发布到测试集群" }, statusMs: at + 1 });
   assert.match(panelOf(cards[1]).elements[0].content, /^```text\n结论：配置还没发布到测试集群\n```$/);
   assert.deepEqual(calls.filter((c) => c[0] === "exec"), [["exec", "devbox", "sh"], ["exec", "devbox", "python3"]]);
+});
+
+// A topic policy.mjs has just dropped from the state because its machine's own bridge took over.
+const handedTopic = (extra = {}) => ({
+  root_message_id: "om_root", title: "myapp / fix", detail: null, app: "claude", notified_status_ms: 5, ended: false,
+  latest_card: { message_id: "om_card", state: "blocked", msg: "继续吗？", status_ms: 5, resolved: false }, ...extra,
+});
+
+test("a handover takes the buttons off the topic's latest card, says on both cards who has it now, and posts nothing", async () => {
+  const { executor, calls, lark } = setup();
+  const patched = [];
+  lark.patchCard = async (messageId, card) => { patched.push([messageId, card]); };
+  await executor.perform({ type: "handover", address: "box/t1", machine: "box", topic: handedTopic() });
+  assert.deepEqual(patched.map(([id]) => id), ["om_card", "om_root"]);
+  const [[, last], [, first]] = patched;
+  assert.equal(last.header.text_tag_list[0].text.content, "已由 box 上的桥接管");
+  assert.equal(JSON.stringify(last).includes('"tag":"button"'), false);
+  assert.match(first.body.elements[0].content, /^\*\*已由 box 上的桥接管\*\*/);
+  assert.equal(JSON.stringify(first).includes("重新开一个 agent"), false);
+  assert.deepEqual(calls, []);
+});
+
+test("a handover leaves a topic's first message alone when it is the command that started the agent", async () => {
+  const { executor, calls } = setup();
+  await executor.perform({ type: "handover", address: "box/t1", machine: "box", topic: handedTopic({ root_card: false }) });
+  assert.deepEqual(calls, [["patchCard", "om_card", "已由 box 上的桥接管"]]);
+});
+
+test("a handover does not touch a latest card that was already collapsed", async () => {
+  const { executor, calls } = setup();
+  const topic = handedTopic({ latest_card: { message_id: "om_card", state: "done", msg: "好了", status_ms: 5, resolved: true, label: "已查看" } });
+  await executor.perform({ type: "handover", address: "box/t1", machine: "box", topic });
+  assert.deepEqual(calls.map((c) => c.slice(0, 2)), [["patchCard", "om_root"]]);
+});
+
+test("an agent started on a machine with its own bridge is confirmed with where its reminders go, and gets no topic here", async () => {
+  const { executor, model, calls } = setup();
+  model.bridges.add("devbox/t9");
+  await executor.perform(spawn());
+  assert.equal(calls.at(-1)[2], "已在 devbox:~/code/myapp 启动 codex（devbox/t50）。devbox 上有自己的桥，它的提醒会发在那边的群里。");
+  assert.equal("devbox/t50" in model.persisted.terminals, false);
+});
+
+test("a private-chat start on a machine with its own bridge opens no topic in this bridge's group", async () => {
+  const { executor, model, calls } = setup();
+  model.bridges.add("devbox/t9");
+  await executor.perform(spawn({ p2p: true }));
+  assert.deepEqual(calls.filter((c) => c[0] === "sendCard"), []);
+  assert.match(calls.at(-1)[2], /devbox 上有自己的桥/);
+});
+
+test("a restart on a machine with its own bridge starts the agent, leaves the old topic as it was, and says where its reminders go", async () => {
+  const { executor, model, calls } = setup({ root_message_id: "om_root", launch: LAUNCH, latest_card: { ...OLD_CARD, resolved: true }, ended: true });
+  model.bridges.add("devbox/t9");
+  await executor.perform(restart());
+  assert.equal(calls.at(-1)[2], "已在 devbox:~/myapp 重新启动 agy（devbox/t50）。devbox 上有自己的桥，它的提醒会发在那边的群里。");
+  assert.equal("devbox/t50" in model.persisted.terminals, false);
+  assert.equal(model.persisted.terminals["devbox/t1s"].root_message_id, "om_root");
+  assert.deepEqual(calls.filter((c) => c[0] === "patchCard"), []);
 });
