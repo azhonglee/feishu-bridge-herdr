@@ -44,7 +44,11 @@ test("start.sh --name starts the bridge knowing which machine it is", () => {
 });
 
 test("start.sh refuses a machine name that is not one, and an option it does not know, and starts nothing", () => {
-  for (const args of [["--name", "a b"], ["--name", "x;y"], ["--name"], ["--nope"]]) {
+  const refused = [
+    ["--name", "a b"], ["--name", "x;y"], ["--name"], ["--nope"], ["--name", ""], ["--on", ""], ["--on", "sgbox", "--dir", ""],
+    ["--on", "sgbox", "--name", "other"], ["--dir", "~/x"],
+  ];
+  for (const args of refused) {
     const hc = fakeHc();
     writeFileSync(hc.log, "");
     const r = spawnSync("sh", [join(REPO, "start.sh"), ...args], {
@@ -101,19 +105,30 @@ printf '%s|%s\\n' "$PWD" "$*" >> "$HC_LOG"
 [ "$1" = get ] && exit 1
 exit 0
 `);
+  // lark-cli lists the profiles in LARK_PROFILES, and says who is logged in to the bridge's own
+  // profile (LARK_USER=no: nobody), in the real lark-cli's pretty-printed JSON.
   writeFileSync(join(bin, "lark-cli"), `#!/bin/sh
-[ "$1 $2" = "profile list" ] || exit 2
-echo "["
-for name in $LARK_PROFILES; do printf '  {\\n    "name": "%s",\\n    "appId": "cli_x"\\n  },\\n' "$name"; done
-echo "]"
+if [ "$1 $2" = "profile list" ]; then
+  echo "["
+  for name in $LARK_PROFILES; do printf '  {\\n    "name": "%s",\\n    "appId": "cli_x"\\n  },\\n' "$name"; done
+  echo "]"
+elif [ "$*" = "--profile herdr-bridge auth status" ]; then
+  printf '{\\n  "identities": {\\n    "bot": {\\n      "available": true\\n    },\\n    "user": {\\n'
+  [ "\${LARK_USER:-yes}" = no ] || printf '      "openId": "ou_me",\\n'
+  printf '      "available": true\\n    }\\n  }\\n}\\n'
+else
+  exit 2
+fi
 `);
-  for (const name of ["hc", "lark-cli"]) chmodSync(join(bin, name), 0o755);
-  const start = (args, { profiles = "cli_avatar herdr-bridge" } = {}) => spawnSync("sh", [join(local, "start.sh"), ...args], {
+  // A stand-in node too: with all three programs found, user-path.sh does not start anyone's shell.
+  writeFileSync(join(bin, "node"), "#!/bin/sh\nexit 0\n");
+  for (const name of ["hc", "lark-cli", "node"]) chmodSync(join(bin, name), 0o755);
+  const start = (args, { profiles = "cli_avatar herdr-bridge", user = "yes", path = `${bin}:${process.env.PATH}` } = {}) => spawnSync("sh", [join(local, "start.sh"), ...args], {
     cwd: root, encoding: "utf8",
-    env: { ...process.env, ...GIT_ENV, PATH: `${bin}:${process.env.PATH}`, HC_LOG: log, MACHINE_HOME: home, LARK_PROFILES: profiles },
+    env: { ...process.env, ...GIT_ENV, SHELL: "/bin/sh", PATH: path, HC_LOG: log, MACHINE_HOME: home, LARK_PROFILES: profiles, LARK_USER: user },
   });
   const calls = () => readFileSync(log, "utf8").trim().split("\n").filter(Boolean).map((line) => line.split("|"));
-  return { root, origin, local, home, start, calls };
+  return { root, origin, local, home, bin, start, calls };
 }
 
 test("start.sh --on clones the bridge on the machine and starts it there under the machine's name", () => {
@@ -184,5 +199,13 @@ test("start.sh --on stops, and starts nothing, when the machine's bridge is too 
   const s = remoteSetup({ startSh: old });
   const r = s.start(["--on", "sgbox"]);
   assert.notEqual(r.status, 0);
+  assert.deepEqual(s.calls().filter(([, a]) => a.startsWith("run ")), []);
+});
+
+test("start.sh --on stops, and starts nothing, when nobody is logged in to the bridge's Feishu app on the machine", () => {
+  const s = remoteSetup();
+  const r = s.start(["--on", "sgbox"], { user: "no" });
+  assert.notEqual(r.status, 0);
+  assert.match(r.stderr, /lark-cli --profile herdr-bridge auth login/);
   assert.deepEqual(s.calls().filter(([, a]) => a.startsWith("run ")), []);
 });

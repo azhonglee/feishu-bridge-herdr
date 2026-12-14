@@ -125,8 +125,14 @@ test("the bridge's own profile is used when this computer has one, the default o
 
 test("a profile named in the environment is used as given, without asking lark-cli", async () => {
   const f = fakeRun(profiles("cli_avatar", "herdr-bridge"));
-  assert.equal(await bridgeProfile(f.run, "other"), "other");
+  assert.equal(await bridgeProfile(f.run, { named: "other", machine: "sgbox" }), "other");
   assert.equal(f.calls.length, 0);
+});
+
+test("a bridge with a machine name always uses its own profile and never the default, whatever lark-cli lists", async () => {
+  for (const listing of [profiles("cli_avatar"), { code: 1, stdout: "", stderr: "boom" }, { code: 0, stdout: "not json", stderr: "" }]) {
+    assert.equal(await bridgeProfile(fakeRun(listing).run, { machine: "sgbox" }), "herdr-bridge");
+  }
 });
 
 test("profiles that cannot be listed mean the default profile", async () => {

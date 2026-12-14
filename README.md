@@ -55,12 +55,13 @@ Mac 睡眠或关机后，Mac 上的桥就停了，远程机器上的 agent 却�
 sh start.sh --on sgbox
 ```
 
-它在 sgbox 上 clone 这个仓库（默认到 `~/feishu-bridge-herdr`，`--dir` 可改；已经有了就 `git pull --ff-only`），再在那里启动桥。更新不了、那边的代码太旧，或者没有 `herdr-bridge` profile 时，它说明原因后停下，什么都不启动。也可以登录到那台机器上自己启动：`sh start.sh --name sgbox`。
+它在 sgbox 上 clone 这个仓库（默认到 `~/feishu-bridge-herdr`，`--dir` 可改；已经有了就 `git pull --ff-only`），再在那里启动桥。更新不了、那边的代码太旧、没有 `herdr-bridge` profile，或者这个 profile 没登录时，它说明原因后停下，什么都不启动。也可以登录到那台机器上自己启动：`sh start.sh --name sgbox`，这样不做上面的检查。不管怎么启动，起了机器名的桥只用 `herdr-bridge` 这个 profile，没有它就停下，不会去用那台机器的默认应用。
 
-- **分工**：Mac 的桥看到 sgbox 上有名为 `feishu-bridge` 的终端，就把 sgbox 上的 agent 交给它：原来话题里的最新卡片收起，写明“已由 sgbox 上的桥接管”，之后的提醒发在 sgbox 的群里。sgbox 的桥停了（终端结束），Mac 的桥再接回来。
+- **分工**：Mac 的桥看到 sgbox 上有名为 `feishu-bridge` 的终端，就把 sgbox 上的 agent 交给它：原来话题里的最新卡片收起，写明“已由 sgbox 上的桥接管”，之后的提醒发在 sgbox 的群里。sgbox 的桥停了（终端结束），Mac 的桥 30 秒后接回来，并给那时还卡住或出错的 agent 补发提醒。
+- Mac 的桥只看那个终端在不在。sgbox 的桥如果反复崩溃重启，终端还在，两边就都不提醒：没收到提醒时看它的日志。
 - **新开 agent**：在 sgbox 的群里发命令。项目登记在 sgbox 上的 `~/.config/herdr-feishu-bridge/projects.json`，写 sgbox 本地的目录，不写 `machine`。那台机器没有 Herdr 窗口，agent 开在一个单独的 hc 终端里，不在窗口的任何 space 里；回复里的地址（如 `sgbox/t5`）可以在 Mac 上 `hc attach`。
 - 在 Mac 的群里照旧可以往 sgbox 开 agent（经 Herdr 窗口，有 space），回复会说明它的提醒发在 sgbox 的群里。
-- 停止：`hc exec --on sgbox -- .local/bin/hc kill feishu-bridge`（hc 给命令的 PATH 里没有它自己，所以写路径）。日志在那台机器的 `~/.local/state/herdr-feishu-bridge/bridge.log`。机器重启后要再执行一次 `sh start.sh --on sgbox`。
+- 停止（在 Mac 上）：`hc kill sgbox/feishu-bridge`。日志在那台机器的 `~/.local/state/herdr-feishu-bridge/bridge.log`。机器重启后要再执行一次 `sh start.sh --on sgbox`。
 
 ## 从飞书新开一个 agent
 

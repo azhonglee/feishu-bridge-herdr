@@ -21,16 +21,22 @@ usage() {
 NAME=
 ON=
 THERE='~/feishu-bridge-herdr'
+DIR_GIVEN=
 while [ $# -gt 0 ]; do
-  [ $# -ge 2 ] || usage
+  # Every option takes a value, and an empty one is a mistake (an unset variable, say): --on ""
+  # must not quietly start the bridge here instead.
+  [ $# -ge 2 ] && [ -n "$2" ] || usage
   case "$1" in
     --name) NAME=$2 ;;
     --on) ON=$2 ;;
-    --dir) THERE=$2 ;;
+    --dir) THERE=$2; DIR_GIVEN=1 ;;
     *) usage ;;
   esac
   shift 2
 done
+# --on names the machine itself, and --dir is where the bridge goes on it.
+[ -z "$ON" ] || [ -z "$NAME" ] || usage
+[ -n "$ON" ] || [ -z "$DIR_GIVEN" ] || usage
 # A machine's name as hc writes it: it goes into an environment variable and into Feishu messages.
 for name in "$NAME" "$ON"; do
   case "$name" in
@@ -41,7 +47,8 @@ done
 # Runs on the machine, with the folder, the machine's name and the repository as $1, $2 and $3.
 # It stops before starting anything when the bridge there cannot be brought up to date, is too old
 # to take a machine name (it would start as if it were this computer's), or has no Feishu app of its
-# own: with the machine's default app it would take over another program's bot.
+# own that you are logged in to. (The bridge itself never uses the machine's default app once it
+# has a machine name; these checks say what is missing before a terminal is started for it.)
 ON_MACHINE='set -eu
 dir=$1
 case "$dir" in
@@ -55,9 +62,18 @@ if ! grep -q FEISHU_BRIDGE_MACHINE "$dir/start.sh"; then
   exit 1
 fi
 . "$dir/user-path.sh"
+if ! command -v lark-cli >/dev/null 2>&1; then
+  echo "start.sh: lark-cli is not installed on $2, or not on the PATH of your shell there" >&2
+  exit 78
+fi
 if ! lark-cli profile list 2>/dev/null | grep -q "\"name\": *\"herdr-bridge\""; then
   echo "start.sh: $2 has no lark-cli profile named herdr-bridge. The bridge needs a Feishu app of its own there; on $2 run:" >&2
   echo "  lark-cli profile add --name herdr-bridge --app-id <App ID> --app-secret-stdin" >&2
+  echo "  lark-cli --profile herdr-bridge auth login" >&2
+  exit 78
+fi
+if ! lark-cli --profile herdr-bridge auth status 2>/dev/null | grep -q "\"openId\""; then
+  echo "start.sh: nobody is logged in to the herdr-bridge profile on $2, so the bridge cannot tell whose messages to take; on $2 run:" >&2
   echo "  lark-cli --profile herdr-bridge auth login" >&2
   exit 78
 fi

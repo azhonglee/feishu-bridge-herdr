@@ -50,3 +50,14 @@ test("run.sh adds ~/.local/bin, where hc installs itself, after what the user's 
   assert.equal(r.status, 78, `${r.error ?? ""}${r.stderr}`);
   assert.equal(h.nodePath().split(":").at(-1), local);
 });
+
+test("user-path.sh can be sourced where unset variables are errors and SHELL is not set", () => {
+  const h = home();
+  // dash, where there is one: bash sets SHELL by itself when it is missing.
+  const sh = existsSync("/bin/dash") ? "/bin/dash" : "sh";
+  const r = spawnSync(sh, ["-c", 'set -eu; . "$1"; printf %s "$PATH"', "sh", join(REPO, "user-path.sh")], {
+    encoding: "utf8", env: { HOME: h.dir, PATH: "/usr/bin:/bin" },
+  });
+  assert.equal(r.status, 0, r.stderr);
+  assert.equal(r.stdout.split(":").at(-1), join(h.dir, ".local", "bin"));
+});

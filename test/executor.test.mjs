@@ -539,11 +539,13 @@ test("a local spawn says 本机", async () => {
 
 // Runs `body` as a bridge started with a machine name (start.sh --name).
 async function asMachine(name, body) {
+  const before = process.env.FEISHU_BRIDGE_MACHINE;
   process.env.FEISHU_BRIDGE_MACHINE = name;
   try {
     return await body();
   } finally {
-    delete process.env.FEISHU_BRIDGE_MACHINE;
+    if (before === undefined) delete process.env.FEISHU_BRIDGE_MACHINE;
+    else process.env.FEISHU_BRIDGE_MACHINE = before;
   }
 }
 
@@ -888,4 +890,33 @@ test("a restart on a machine with its own bridge starts the agent, leaves the ol
   assert.equal("devbox/t50" in model.persisted.terminals, false);
   assert.equal(model.persisted.terminals["devbox/t1s"].root_message_id, "om_root");
   assert.deepEqual(calls.filter((c) => c[0] === "patchCard"), []);
+});
+
+test("a machine is taken back only after a wait: then its blocked agents are reminded of", async () => {
+  const { executor, model, calls, scheduled } = setup();
+  model.live.set("box/t1", { status: blocked, statusMs: 7, where: null, name: null, cwd: null, fgCwd: null });
+  await executor.perform({ type: "takeback", machine: "box" });
+  assert.deepEqual(calls, []);
+  assert.equal(scheduled.length, 1);
+  assert.ok(scheduled[0].ms >= 10_000);
+  await scheduled[0].task();
+  assert.deepEqual(calls.map((c) => c.slice(0, 2)), [["readText", "box/t1"], ["sendCard", "oc_chat"], ["replyCard", "om_root1"]]);
+});
+
+test("a machine whose bridge is back before the wait is over is not taken back", async () => {
+  const { executor, model, calls, scheduled } = setup();
+  model.live.set("box/t1", { status: blocked, statusMs: 7, where: null, name: null, cwd: null, fgCwd: null });
+  await executor.perform({ type: "takeback", machine: "box" });
+  model.bridges.add("box/t10");
+  await scheduled[0].task();
+  assert.deepEqual(calls, []);
+});
+
+test("a handover of a topic that has its own first card but no reminder yet says on that card who has it now", async () => {
+  const { executor, lark } = setup();
+  const patched = [];
+  lark.patchCard = async (messageId, card) => { patched.push([messageId, card]); };
+  await executor.perform({ type: "handover", address: "box/t1", machine: "box", topic: handedTopic({ latest_card: null, root_card: true }) });
+  assert.deepEqual(patched.map(([id]) => id), ["om_root"]);
+  assert.match(patched[0][1].body.elements[0].content, /^\*\*已由 box 上的桥接管\*\*/);
 });

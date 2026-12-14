@@ -1,7 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { mkdtempSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { LAUNCHER, createHerdr } from "../lib/herdr.mjs";
@@ -172,3 +172,27 @@ test("the launcher starts the agent directly when it does not know the user's sh
   const r = launch(["printf", "%s|", "a b"], { shell: "/opt/odd/nu" });
   assert.equal(r.stdout, "a b|");
 });
+
+test("starting without a window is written to the log, once", async () => {
+  const f = windowless();
+  const logs = [];
+  const herdr = createHerdr(f.run, { localHome: "/Users/me", log: (line) => logs.push(line) });
+  await herdr.openAgentSpace({ ...space, machine: null });
+  await herdr.openAgentSpace({ ...space, machine: null });
+  assert.equal(logs.length, 1);
+  assert.match(logs[0], /herdr-app is not installed/);
+});
+
+test("a herdr-app that ran and failed for another reason is an error, not a start without a window", async () => {
+  const f = fakeRun({ opened: { code: -1, stdout: "", stderr: "open ENOENT: no such file ~/x\n[run] timed out after 60000 ms" } });
+  const err = await createHerdr(f.run, { localHome: "/Users/me" }).openAgentSpace({ ...space, machine: null }).catch((e) => e);
+  assert.match(err.message, /timed out/);
+  assert.equal(f.calls.filter((c) => c.cmd === "hc").length, 0);
+});
+
+for (const shell of ["/bin/bash", "/bin/zsh", "/bin/dash", "/bin/ksh"]) {
+  test(`the launcher hands the agent its arguments as they are through ${shell}`, { skip: !existsSync(shell) }, () => {
+    const r = launch(["printf", "%s|", "--help 修 bug", "a b", "$HOME; echo no", "it's"], { shell });
+    assert.equal(r.stdout, "--help 修 bug|a b|$HOME; echo no|it's|");
+  });
+}

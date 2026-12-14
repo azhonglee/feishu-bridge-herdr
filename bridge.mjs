@@ -8,7 +8,7 @@ import { planCommand, planTopicRestart } from "./lib/commands.mjs";
 import { createExecutor } from "./lib/executor.mjs";
 import { createHc } from "./lib/hc.mjs";
 import { parseHcLine } from "./lib/hc-events.mjs";
-import { chatName } from "./lib/here.mjs";
+import { chatName, machineName } from "./lib/here.mjs";
 import { createHerdr } from "./lib/herdr.mjs";
 import { bridgeProfile, createLark, withProfile } from "./lib/lark.mjs";
 import { createLog } from "./lib/log.mjs";
@@ -26,9 +26,9 @@ async function main() {
   mkdirSync(store.dir, { recursive: true });
   const log = createLog(join(store.dir, "bridge.log"));
 
-  // The Feishu app: the bridge's own lark-cli profile where this computer keeps one (its default
-  // app is then another program's), else lark-cli's default.
-  const profile = await bridgeProfile(run, process.env.FEISHU_BRIDGE_LARK_PROFILE || null);
+  // The Feishu app: the bridge's own lark-cli profile on a machine it was started on by name, or
+  // where this computer keeps one; else lark-cli's default.
+  const profile = await bridgeProfile(run, { named: process.env.FEISHU_BRIDGE_LARK_PROFILE || null, machine: machineName() });
   const lark = createLark(run, { profile });
   const hc = createHc(run);
   const owner = process.env.FEISHU_BRIDGE_OWNER || (await lark.ownerOpenId());
@@ -49,7 +49,7 @@ async function main() {
     log(`created topic chat ${model.persisted.chat_id}`);
   }
 
-  const herdr = createHerdr(run);
+  const herdr = createHerdr(run, { log });
   const projectsFile = process.env.FEISHU_BRIDGE_PROJECTS || undefined;
   // Everything that changes the model runs one at a time, in order.
   let queue = Promise.resolve();
