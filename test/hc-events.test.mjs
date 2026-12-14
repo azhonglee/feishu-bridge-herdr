@@ -99,3 +99,23 @@ test("other events are ignored and bad lines are null", () => {
   assert.equal(parseHcLine(JSON.stringify({ jsonrpc: "2.0", method: "other" })), null);
   assert.equal(parseHcLine("null"), null);
 });
+
+// As hc 0.1.23 writes them when a machine's line drops and comes back (taken from a real stream):
+// `missed` and `heartbeat` are notifications of their own, not kinds of `event`, and `missed`
+// carries the fresh snapshot in its params.
+test("a missed notification that carries a fresh snapshot is a snapshot", () => {
+  const line = '{"jsonrpc":"2.0","method":"missed","params":{"seq":6,"terminals":[{"address":"box/t1","name":"feishu-bridge","state":"live","status":null,"status_ms":null,"labels":{},"cwd":"/home/me"}]}}';
+  assert.deepEqual(parseHcLine(line), {
+    kind: "snapshot",
+    seq: 6,
+    terminals: [{ address: "box/t1", live: true, status: null, statusMs: null, where: null, name: "feishu-bridge", cwd: "/home/me", fgCwd: null, argv: null, createdMs: null }],
+  });
+});
+
+test("a missed notification with no snapshot means the subscriber fell behind", () => {
+  assert.deepEqual(parseHcLine('{"jsonrpc":"2.0","method":"missed","params":{"seq":6}}'), { kind: "missed" });
+});
+
+test("a heartbeat notification is nothing to act on", () => {
+  assert.equal(parseHcLine('{"jsonrpc":"2.0","method":"heartbeat","params":{"seq":6}}'), null);
+});
