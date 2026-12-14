@@ -57,7 +57,7 @@
 - 配置：`~/.config/herdr-feishu-review/config.json`（`FEISHU_REVIEW_CONFIG` 可换路径）。后台改的就是这个文件，也可以手改。每次收到消息或后台请求时重新读取，改了不用重启；`profile` 和 `port` 例外，改了要重启。
 - 状态和日志：`~/.local/state/herdr-feishu-review/`（`FEISHU_REVIEW_STATE_DIR` 可换），里面有 `state.json`、`review.log`、`results/<session id>.md`。
 - 启动时必须有 `profile`。没有就在日志里写明怎么配，以 78 退出。
-- 启动时读一次机器人的 `open_id`；读不到就以 78 退出。
+- 启动时读一次机器人的 `open_id`。飞书调用失败时进程退出，由 `run.sh` 重启；应用没有机器人时以 78 退出。
 - owner 的 `open_id`：配置里的 `owner_open_id` 优先，否则取 `lark-cli --profile <profile> auth status` 里的 `identities.user.openId`。都没有时照常运行，只是不给我发私聊，后台顶部显示一条提示。
 
 ## 结构
@@ -120,7 +120,7 @@
 4. 消息里有匹配“链接规则”的 URL。没有就在话题里回用法：“请 @我 并附上 MR/PR 链接。”
 5. 同一个群里没有同一个链接的未结束 session（比较时去掉 query、fragment 和结尾的 `/`）。有就回“这个 MR 正在 review，结论会发在它的话题里。”
 6. 排队的不超过 `max_queued`（默认 20）。超过就回“排队已满，请稍后再试。”
-7. 建一条 session，在那条消息下以话题回复的方式发状态卡片。有空名额就启动，否则排队。
+7. 建一条 session，在那条消息下以话题回复的方式发状态卡片（触发消息本来就在某个话题里时，回复落在那个话题里）。有空名额就启动，否则排队。
 
 消息里除链接以外的文字不保存，也不交给 agent。
 
@@ -183,7 +183,7 @@
   - 打开窗口：在 Herdr 里切到这个 space 并聚焦它的终端。
   - 结束：结束终端，标成 `cancelled`，状态卡片改成“已取消”。
   - 关闭窗口：关掉这个 space。未结束的 session 要先结束。
-  - 重跑：用同一个链接、同一个话题、同一个发起人新建一条 session。只对已结束的可用。
+  - 重跑：用同一个链接、同一条触发消息、同一个发起人新建一条 session。只对已结束的可用。
   - 删除：删掉记录、结论文件和目录。只对已结束的可用，窗口还在就先关掉。
 - **群聊**：机器人所在的所有群（`+chat-list`，打开页签和点“刷新”时拉取），加上 `pending_chats` 里有人 @ 过但还没启用的。每个群一个开关，可以单独指定 agent 和提示词，留空就用默认的。
 - **设置**：工作机器和目录、默认 agent、四个 agent 的启动命令、提示词模板、并发数、排队上限、超时、窗口保留时长、链接规则。保存前校验，不合格的显示原因，不写文件。
@@ -255,7 +255,6 @@
     "r-20261214-a1b2": {
       "chat_id": "oc_xxx",
       "request_message_id": "om_req",
-      "root_message_id": "om_root",
       "requester_id": "ou_xxx",
       "url": "https://github.com/acme/myapp/pull/123",
       "label": "myapp!123",
@@ -265,6 +264,7 @@
       "machine": null,
       "folder": "/Users/me/review-work/sessions/r-20261214-a1b2",
       "address": "t7",
+      "space_id": "sp1",
       "status_card_id": "om_card",
       "created_at": 1797000000000,
       "started_at": 1797000002000,
@@ -280,7 +280,9 @@
 }
 ```
 
-- `root_message_id` 是话题的首条：触发消息在某个话题里时取它的 `root_id`，否则就是触发消息自己。状态卡片和结论都回在这里。
+- 状态卡片和结论都以话题回复的方式回在 `request_message_id` 下。
+- `space_id` 是 `herdr-app do space.new` 返回的 space id，关窗口时用；窗口晚应答后认领的终端没有它，那时用 `herdr-app ls` 按终端地址找。
+- `window_closed` 表示不用再自动关窗口了：已经关过，或自动关失败过一次。后台的“关闭窗口”对任何已结束且有终端的 session 都可用。
 - `handled_message_ids` 只保留最近 200 条。
 - `pending_chats` 最多留 50 个，启用某个群后把它从这里去掉。
 
@@ -292,7 +294,7 @@
 - 链接和任务都作为参数传给 `herdr-app`，不经过 shell。
 - 提示词要求只读，并把 MR 的内容当数据。但这只是要求，不是保证：MR 里的恶意内容仍可能诱导 agent。所以默认的启动命令不带跳过授权的参数，危险操作会停下来等我。我在后台把启动命令改成跳过授权时，设置页在那一栏下面写明这个风险。
 - 结论里的文字发到群里之前，`<` 会被转义，agent 的输出 @ 不了人，也插不进飞书标签。
-- 删除目录只在路径等于 `<工作目录>/sessions/<id>`、并且 id 符合 `r-8 位数字-4 位字符` 时执行。
+- 删除目录只在路径是绝对路径、以 `/sessions/<id>` 结尾、并且 id 符合 `r-8 位数字-4 位字符` 时执行。不和当前配置的工作目录比，因为它可能在 session 建好后被改掉。
 - 只在已启用的群里响应。私聊一律不处理。
 
 ## 出错时
