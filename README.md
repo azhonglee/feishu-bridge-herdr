@@ -108,4 +108,5 @@ hc run --bg --name fake-agent -- sh dev/fake-agent.sh
 
 - **一个 agent 一个话题**：`state.json` 记住每个终端地址对应哪个话题、最新一张卡片是哪条消息。agent 在话题里重开、换了地址，话题记录跟着挪到新地址。
 - **只认本人**：只处理 owner（你的 open_id）在“Herdr Agents”群或和机器人私聊里发的消息，其他群和别人的消息一律忽略。
+- **带标签的终端不提醒**：终端带着标签 `feishu-bridge.notify=off` 时，桥不为它开话题、不发卡片，留给别的程序管（[feishu-review-herdr](https://github.com/azhonglee/feishu-review-herdr) 给自己开的 agent 都打这个标签）。手动屏蔽一个终端：`hc label <终端> feishu-bridge.notify=off`；`hc label <终端> feishu-bridge.notify=` 去掉标签后，之后的状态变化照常提醒。打标签时已经有话题的，最新一张卡片收起并标“已屏蔽”，话题按已结束处理。
 - **不轻易挂掉**：`lark-cli` 和 `hc events` 子进程挂了由 `lib/supervise.mjs` 重启，间隔逐次拉长；`run.sh` 在 Node 进程退出 5 秒后再拉起来；整个桥跑在一个不随父进程退出的 hc 终端（`feishu-bridge`）里。

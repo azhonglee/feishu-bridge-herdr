@@ -186,6 +186,72 @@ test("error and done notify; working and idle alone do not", () => {
   assert.deepEqual(applyEvent(m, st("t3", "idle", "", 1)), []);
 });
 
+test("a muted terminal gets no reminder and no topic, from events or from a snapshot", () => {
+  const m = fresh();
+  applyEvent(m, { kind: "meta", address: "devbox/t7", where: "review / 1", name: null, muted: true });
+  assert.deepEqual(applyEvent(m, st("devbox/t7", "blocked", "trust this folder?", 1)), []);
+  assert.deepEqual(applyEvent(m, st("devbox/t7", "done", "ok", 2)), []);
+  assert.deepEqual(applyEvent(m, { kind: "ended", address: "devbox/t7" }), []);
+  assert.deepEqual(applyEvent(m, snap([term("devbox/t8", "blocked", 3, { muted: true }), term("t1", "blocked", 4)])), [
+    { type: "notify", address: "t1", status: { state: "blocked", app: "claude", msg: "blocked msg", kind: null }, statusMs: 4 },
+  ]);
+  assert.deepEqual(Object.keys(m.persisted.terminals), ["t1"]);
+});
+
+test("muting a terminal that already has a topic closes its card and the topic; nothing more is sent", () => {
+  const m = fresh();
+  applyEvent(m, st("devbox/t7", "blocked", "trust this folder?", 1));
+  Object.assign(m.persisted.terminals["devbox/t7"], { root_message_id: "om_root", latest_card: card("om_c", "blocked", "trust this folder?", 1) });
+  assert.deepEqual(applyEvent(m, { kind: "meta", address: "devbox/t7", muted: true }, 5_000), [
+    { type: "resolve", address: "devbox/t7", label: "已屏蔽", state: "blocked" },
+  ]);
+  const t = m.persisted.terminals["devbox/t7"];
+  assert.deepEqual([t.ended, t.ended_at, t.muted], [true, 5_000, true]);
+  assert.deepEqual(applyEvent(m, { kind: "meta", address: "devbox/t7", muted: true }, 6_000), []);
+  assert.deepEqual(applyEvent(m, st("devbox/t7", "working", "", 2)), []);
+  assert.deepEqual(applyEvent(m, st("devbox/t7", "done", "ok", 3)), []);
+  assert.deepEqual(applyEvent(m, { kind: "ended", address: "devbox/t7" }), []);
+});
+
+test("a snapshot that shows a topic's terminal muted closes the topic the same way", () => {
+  const m = fresh();
+  m.persisted.terminals["devbox/t7"] = topic({ latest_card: card("om_c", "blocked", "q", 5) });
+  m.persisted.terminals["devbox/t8"] = topic({ root_message_id: null });
+  const actions = applyEvent(m, snap([term("devbox/t7", "done", 9, { muted: true }), term("devbox/t8", "error", 9, { muted: true })]), 7_000);
+  assert.deepEqual(actions, [{ type: "resolve", address: "devbox/t7", label: "已屏蔽", state: "done" }]);
+  assert.deepEqual(Object.values(m.persisted.terminals).map((t) => [t.ended, t.ended_at, t.muted]), [[true, 7_000, true], [true, 7_000, true]]);
+});
+
+test("taking the label off brings the reminders back, in the topic that muting closed", () => {
+  const m = fresh();
+  m.persisted.terminals["devbox/t7"] = topic({ notified_status_ms: 1 });
+  applyEvent(m, { kind: "meta", address: "devbox/t7", muted: true }, 5_000);
+  assert.deepEqual(applyEvent(m, { kind: "meta", address: "devbox/t7", muted: false }), []);
+  const t = m.persisted.terminals["devbox/t7"];
+  assert.deepEqual([t.ended, "ended_at" in t, "muted" in t], [false, false, false]);
+  assert.deepEqual(applyEvent(m, st("devbox/t7", "done", "ok", 9)), [
+    { type: "notify", address: "devbox/t7", status: { state: "done", app: "claude", msg: "ok", kind: null }, statusMs: 9 },
+  ]);
+});
+
+test("a snapshot that shows the label gone reopens the topic that muting closed", () => {
+  const m = fresh();
+  m.persisted.terminals["devbox/t7"] = topic({ ended: true, ended_at: 5_000, muted: true });
+  m.persisted.terminals["devbox/t8"] = topic({ ended: true, ended_at: 5_000 });
+  assert.deepEqual(applyEvent(m, snap([term("devbox/t7", "working"), term("devbox/t8", "working")])), []);
+  const t = m.persisted.terminals["devbox/t7"];
+  assert.deepEqual([t.ended, "ended_at" in t, "muted" in t], [false, false, false]);
+  assert.equal(m.persisted.terminals["devbox/t8"].ended, true);
+});
+
+test("a topic that ended for another reason stays ended when a label changes", () => {
+  const m = fresh();
+  m.persisted.terminals["devbox/t7"] = topic({ ended: true, ended_at: 1_000 });
+  applyEvent(m, { kind: "meta", address: "devbox/t7", muted: true }, 5_000);
+  applyEvent(m, { kind: "meta", address: "devbox/t7", muted: false }, 6_000);
+  assert.deepEqual([m.persisted.terminals["devbox/t7"].ended, m.persisted.terminals["devbox/t7"].ended_at], [true, 1_000]);
+});
+
 test("leaving an alerted state resolves the latest unresolved card", () => {
   const m = fresh();
   applyEvent(m, st("t1", "blocked", "q", 1));
