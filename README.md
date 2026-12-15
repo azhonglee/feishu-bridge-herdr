@@ -4,6 +4,8 @@
 
 本机和远程机器上的 agent 进入 blocked、error 或 done 时，推送到飞书话题群“Herdr Agents”，每个 agent 一个话题。在卡片上点按钮或输入文字，内容会送回对应的终端。完成和出错的卡片会把 agent 最后一次的完整回复展开显示（pi、codex、agy 从它们自己的会话记录里读，其他 agent 从终端里截取；太长时省略中间）。原理见下面的[工作原理](#工作原理)，完整设计见 `docs/design.md`。
 
+桥默认跑在开着 Herdr 窗口的那台电脑上；也可以在远程机器上再常驻一个，见[在远程机器上常驻](#在远程机器上常驻)。
+
 ## 安装
 
 需要 Node（≥ 22）、`hc` 和已登录的 `lark-cli`，不依赖第三方包。克隆到任意目录，下面的命令都在仓库根目录里执行：
@@ -32,6 +34,35 @@ sh start.sh
 
 第一次启动时，机器人会建一个话题群“Herdr Agents”并把你拉进去。
 
+## 在远程机器上常驻
+
+Mac 睡眠或关机后，Mac 上的桥就停了，远程机器上的 agent 却还在干活。可以在那台机器上再起一个桥，它一直开着。这是另一个桥，不是把 Mac 上的搬过去：它有自己的飞书应用、自己的群“Herdr Agents · <机器名>”、自己的状态和项目表。两个桥同时跑，Mac 的桥不再管那台机器上的 agent。
+
+先在那台机器上准备一次（下面以 hc 里叫 `sgbox` 的机器为例）：
+
+1. 装好 Node（≥ 22）、`hc` 和 `lark-cli`，并且能 clone 这个仓库。
+2. 在飞书开放平台新建一个应用，照上面的“一次性配置”配好。那台机器上 lark-cli 的默认应用如果有别的程序在用，不能给桥用：两边会收到彼此的消息和卡片点击。
+3. 把新应用加成名为 `herdr-bridge` 的 profile（不加 `--use`，默认应用不变），再登录一次，桥靠它知道哪些操作是你做的：
+
+   ```sh
+   lark-cli profile add --name herdr-bridge --app-id <App ID> --app-secret-stdin
+   lark-cli --profile herdr-bridge auth login
+   ```
+
+然后在 Mac 上执行：
+
+```sh
+sh start.sh --on sgbox
+```
+
+它在 sgbox 上 clone 这个仓库（默认到 `~/feishu-bridge-herdr`，`--dir` 可改；已经有了就 `git pull --ff-only`），再在那里启动桥。更新不了、那边的代码太旧、没有 `herdr-bridge` profile，或者这个 profile 没登录时，它说明原因后停下，什么都不启动。也可以登录到那台机器上自己启动：`sh start.sh --name sgbox`，这样不做上面的检查。不管怎么启动，起了机器名的桥只用 `herdr-bridge` 这个 profile，没有它就停下，不会去用那台机器的默认应用。
+
+- **分工**：Mac 的桥看到 sgbox 上有名为 `feishu-bridge` 的终端，就把 sgbox 上的 agent 交给它：原来话题里的最新卡片收起，写明“已由 sgbox 上的桥接管”，之后的提醒发在 sgbox 的群里。sgbox 的桥停了（终端结束），Mac 的桥 30 秒后接回来，并给那时还卡住或出错的 agent 补发提醒。
+- Mac 的桥只看那个终端在不在。sgbox 的桥如果反复崩溃重启，终端还在，两边就都不提醒：没收到提醒时看它的日志。
+- **新开 agent**：在 sgbox 的群里发命令。项目登记在 sgbox 上的 `~/.config/herdr-feishu-bridge/projects.json`，写 sgbox 本地的目录，不写 `machine`。那台机器没有 Herdr 窗口，agent 开在一个单独的 hc 终端里，不在窗口的任何 space 里；回复里的地址（如 `sgbox/t5`）可以在 Mac 上 `hc attach`。
+- 在 Mac 的群里照旧可以往 sgbox 开 agent（经 Herdr 窗口，有 space），回复会说明它的提醒发在 sgbox 的群里。
+- 停止（在 Mac 上）：`hc kill sgbox/feishu-bridge`。日志在那台机器的 `~/.local/state/herdr-feishu-bridge/bridge.log`。机器重启后要再执行一次 `sh start.sh --on sgbox`。
+
 ## 从飞书新开一个 agent
 
 在“Herdr Agents”群里新发一条消息（它会成为一个新话题）：
@@ -49,7 +80,7 @@ sh start.sh
 - 话题里的 agent 退出或结束后，在这个话题里发 `@机器人 /agy 重新看一下`（四个 agent 都行，补充说明可省略），会在原来的目录重新开一个，接管这个话题：从飞书启动的话题会把原来的任务和补充说明一起交给它；其他话题要写上任务。agent 还在运行时，话题里的 `/xxx` 照旧当文字发给它（比如它自己的 `/compact`）。旧的那个 space 不会自动关。
 - 命令写错或启动失败时，直接在那个话题里重发命令就行，新开的 agent 用这个话题。
 - 任务文字只作为 agent 的第一条消息，不会当成 shell 命令执行。
-- 需要 Herdr 窗口开着；那台机器上没装这个 agent 时，窗口里会弹报错，不会有卡片。
+- 需要 Herdr 窗口开着；那台机器上没装这个 agent 时，窗口里会弹报错，不会有卡片。桥所在的电脑没装 herdr-app 时（远程机器上的桥），agent 开在一个单独的 hc 终端里，不在任何 space 里。
 - Herdr 窗口没及时应答时（比如远程机器刚重连），机器人先回复“窗口没有及时应答，它可能还在打开”。agent 在 10 分钟内开出来，就接到这个话题，并回复“已在 … 启动”；没开出来就不再回复。
 - 需要飞书应用能收到消息（见上面的一次性配置第 2、3 条）。桥日志里的 `message … ignored` 表示收到了消息但没处理（不是你发的、不在这个群或私聊里、或是重复的）。
 
@@ -58,7 +89,7 @@ sh start.sh
 - 日志：`~/.local/state/herdr-feishu-bridge/bridge.log`，也可以 `hc read feishu-bridge`。超过 5 MB 时旧的改名为 `bridge.log.1`。
 - 重启后会按 hc 的最新快照对账：收起过时的卡片，补发停机期间卡住或出错、还没提醒过的 agent。结束超过 7 天的话题会从状态文件里清掉。
 - 状态：`~/.local/state/herdr-feishu-bridge/state.json`。删掉它会在下次启动时新建一个群。
-- 环境变量：`FEISHU_BRIDGE_STATE_DIR` 换状态目录，`FEISHU_BRIDGE_OWNER` 指定只接受谁的操作（open_id）。
+- 环境变量：`FEISHU_BRIDGE_STATE_DIR` 换状态目录，`FEISHU_BRIDGE_OWNER` 指定只接受谁的操作（open_id），`FEISHU_BRIDGE_LARK_PROFILE` 指定用哪个 lark-cli profile（不设时，有名为 `herdr-bridge` 的 profile 就用它，否则用默认应用）。`FEISHU_BRIDGE_MACHINE` 是这台机器的名字，由 `start.sh --name` 设置。
 
 ## 测试
 

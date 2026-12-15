@@ -12,11 +12,11 @@
 
 ## 不做的事
 
-- Mac 睡眠或合盖时不推送。桥跑在 Mac 上，Mac 停了它也停。
+- Mac 睡眠或合盖时，Mac 上的桥不推送：Mac 停了它也停。远程机器上的 agent 可以靠那台机器自己的桥，见“在远程机器上跑”。
 - 不解析 agent 屏幕上的选项文字。卡片只给固定的按键按钮，外加一个文字输入框。
 - 不做多用户。只接受我本人的操作。
 - 不做从飞书跳回 Herdr 窗口的链接。
-- 不支持在远程机器上跑，也不做成 Herdr mod。代码只依赖 `hc` 和 `lark-cli`，以后要搬过去也不难。
+- 不做成 Herdr mod。
 
 ## 运行方式
 
@@ -28,6 +28,7 @@
   ```
 
   所以桥在 Herdr 里看得见。`start.sh` 先切到仓库目录再执行它，终端的工作目录就总是仓库根目录，不随调用它的位置变：从一个之后被删掉的目录（比如某个工作树）启动的话，桥会起不了 `hc` 和 `lark-cli`。`run.sh` 在一个循环里跑 `node bridge.mjs`，进程崩溃后 5 秒重启。
+- `start.sh --name <机器名>` 让桥知道自己在哪台机器上；`start.sh --on <机器>` 从本机把桥起在一台远程机器上。见“在远程机器上跑”。
 - 不用 hc 的 `--keep`：没有 OSC 7577 恢复命令时，它恢复出来的是一个 shell，不是桥；而实现 7577 需要签名令牌，不值得。Mac 重启后要重新运行 `start.sh`。
 - 运行状态和日志放在 `~/.local/state/herdr-feishu-bridge/`：`state.json` 和 `bridge.log`。可以用环境变量 `FEISHU_BRIDGE_STATE_DIR` 换目录。
 - 我的 open_id 启动时从 `lark-cli auth status` 读取，也可以用环境变量 `FEISHU_BRIDGE_OWNER` 指定。读不到就拒绝启动。
@@ -61,7 +62,8 @@
 | 文件 | 职责 | 纯函数 |
 |---|---|---|
 | `bridge.mjs` | 入口：拉起子进程，把各模块串起来 | 否 |
-| `run.sh` / `start.sh` | 崩溃后重启的循环；以 hc 终端启动桥 | 否 |
+| `run.sh` / `start.sh` | 崩溃后重启的循环；以 hc 终端启动桥，在本机或在一台远程机器上 | 否 |
+| `user-path.sh` | 找不到 `hc`、`lark-cli` 或 `node` 时，把 PATH 换成用户登录交互 shell 里的那个 | 否 |
 | `lib/executor.mjs` | 执行 policy 和 actions 给出的动作：调 hc 和 lark，更新状态 | 否（依赖注入，可用假对象测试） |
 | `lib/run.mjs` | 起一个子进程、喂 stdin、收集输出，带超时 | 否 |
 | `lib/hc-events.mjs` | 把 hc 输出的每一行解析成统一格式的事件 | 是 |
@@ -69,7 +71,9 @@
 | `lib/cards.mjs` | 生成卡片 JSON | 是 |
 | `lib/actions.mjs` | 校验飞书回调，翻译成要执行的 hc 命令 | 是 |
 | `lib/store.mjs` | `state.json` 的读写（先写临时文件再改名，保证不会写坏） | 否 |
-| `lib/lark.mjs` | 调 lark-cli：建群、发消息、在话题里回复、改消息 | 否 |
+| `lib/lark.mjs` | 调 lark-cli：建群、发消息、在话题里回复、改消息；决定用哪个 profile | 否 |
+| `lib/herdr.mjs` | 开一个跑 agent 的 space；没有窗口时改用 `hc run` | 否 |
+| `lib/here.mjs` | 这台机器在飞书里叫什么：群名，以及本机地址和目录的写法 | 是（读环境变量） |
 | `lib/hc.mjs` | 调 hc：读屏幕和历史、发按键、发文字、查终端记录、在某台机器上跑命令 | 否 |
 | `lib/reply.mjs` | 从终端文字里找出 agent 最后一次的完整回复；把 markdown 回复处理成卡片能用的样子 | 是 |
 | `lib/sessions.mjs` | 三个会话记录读取器共用的小工具：解析输出、按时间对账 | 是 |
@@ -186,7 +190,7 @@
 - `latest_card.preview` 是状态消息为空时（pi、codex）回复全文压成一行的开头，给话题首卡用。`latest_card.screen` 和 `latest_card.reply` 是这张卡片上的屏幕最后几行和回复全文（`{ text, markdown }`，最多约 18 KB），收起卡片时用来照原样重画，收起后就从记录里删掉，所以每个话题最多只存一份。`latest_card.kind` 是提问的种类，重画卡片时决定有没有输入框；`latest_card.sent` 是从这张卡片发出去的按键和文字（`[{ text, at }]`，最多 8 项），和 `screen`、`reply` 一样，收起后从记录里删掉。提醒被收起后多两个字段：`label` 是收起的原因（“已继续”等），`resolved_state` 是那时 agent 的状态（`null` 表示 agent 已退出），决定话题首卡的颜色。
 - `notified_status_ms` 是最近一次已发出（或正在发）的提醒的 `status_ms`，用来去重。提醒没发出去时退回上一张卡片的 `status_ms`（没有就是 `null`），免得一条没人看到的提醒被当成发过。
 - `handled_message_ids` 同时记已处理的消息 `message_id` 和卡片回调 `event_id`，只保留最近 200 条。
-- 第一次启动、没有 `chat_id` 时，机器人建一个话题群，名字叫“Herdr Agents”，把我拉进去，再把 `chat_id` 写进来。
+- 第一次启动、没有 `chat_id` 时，机器人建一个话题群，名字叫“Herdr Agents”（起了机器名的桥叫“Herdr Agents · <机器名>”），把我拉进去，再把 `chat_id` 写进来。
 
 ## 启动和重连
 
@@ -195,7 +199,7 @@
   - 还在运行、但最新卡片已过时（状态或 `status_ms` 对不上）的：收起卡片，按当前状态标“已继续”“已查看”“已完成”或“agent 已退出”。
   - 快照里找不到的终端不动：它所在的机器可能只是断开了。
   - 补发：处于 blocked 或 error、并且这个 `status_ms` 没提醒过的 agent，补发一张卡片（旧卡片照常被它取代）。done 不补，免得一重启就涌入一堆“完成了”。已经提醒过的永远不重发。
-- hc 的规则：`missed` 后会补一份新快照；凡是 `seq` 不大于最近一份快照的事件都丢掉。`missed` 事件里如果直接带着快照，就按快照处理。
+- hc 的规则：`missed` 后会补一份新快照；凡是 `seq` 不大于最近一份快照的事件都丢掉。实测（hc 0.1.23，2026-12-14）`missed` 是一条独立的通知，不是 `event` 的一种：`{"method":"missed","params":{"seq","terminals"}}`，新快照就在它的 `params` 里；远程机器的连接断开又恢复后发的就是它。两种写法都按快照处理。
 - 只要终端有状态记录，就算 agent，子 agent 也一样。桥自己不上报状态，所以不会给自己发提醒。
 
 ## 卡片
@@ -236,6 +240,27 @@
 - `bridge.log` 超过 5 MB 时改名为 `bridge.log.1`（替换更早的那份），再从新文件写起。
 - 屏幕最后几行读不到时，卡片照发，只是不带屏幕内容。
 
+## 在远程机器上跑
+
+日期：2026-12-14
+
+Mac 停了，Mac 上的桥也停，远程机器上的 agent 却还在跑。所以远程机器可以有自己的桥，和 Mac 的桥同时跑。
+
+- **是另一个桥，不是搬家**：远程的桥只连那台机器自己的 hc core，只看得到那台机器上的终端。它有自己的状态目录、项目表、飞书应用和群，和 Mac 的桥不共用任何东西。
+- **飞书应用**：同一个应用的长连接事件只会送到其中一个连接，所以两个桥不能共用应用；那台机器上 lark-cli 的默认应用也可能有别的程序在用。没有机器名的桥启动时看 `lark-cli profile list`：有名为 `herdr-bridge` 的 profile，所有调用就都带 `--profile herdr-bridge`（包括两路 `event consume`）；没有、或者列不出来，就用默认应用（Mac 上就是这样，行为不变）。有机器名的桥不看列表，永远用 `herdr-bridge`：profile 不在时每个调用都失败，桥在第一步（读我的 open_id）就以配置错误退出，绝不会退回默认应用。`FEISHU_BRIDGE_LARK_PROFILE` 可以指定别的名字。
+- **机器名**：`start.sh --name <机器名>` 把名字放进 `FEISHU_BRIDGE_MACHINE`。有名字的桥把群建成“Herdr Agents · <机器名>”，并把自己机器上的终端和目录写成 Mac 上看到的样子：`sgbox/t7`、`sgbox:~/code`，而不是“本机 t7”，这样飞书里的地址可以直接在 Mac 上用。状态文件里的地址仍然是 hc 给的 `t7`，只在显示时加前缀（`lib/here.mjs`）。
+- **没有窗口时开 agent**：`herdr-app` 没装（起不来，`ENOENT`）时，`lib/herdr.mjs` 改用 `hc run --bg --no-parent --json --cwd <目录> -- sh -c <启动脚本> sh <argv…>`。`--no-parent` 不能少：不然 agent 是桥那个终端的子终端，桥一重启它就跟着结束。启动脚本和窗口的做法一样，经用户的登录交互 shell（`$SHELL -lic 'exec "$@"'`）启动，agent 才有 profile 里配的 PATH；argv 原样交给 agent，任务文字不会被当成 shell。这样开出来的终端不在任何 space 里。
+- **PATH**：hc 用登录环境启动程序。实测（sgbox，zsh）这个环境的 PATH 只有系统目录，`~/.local/bin` 是交互 shell 才加的，所以终端里找不到 `hc` 和 `lark-cli`，桥起不来。`run.sh` 和远程那段启动脚本都先执行 `user-path.sh`：三个程序有一个找不到，就问用户的登录交互 shell 要它的 PATH（输出里单独一行、带标记，免得被 shell 启动时打印的东西搅乱），末尾再补上 hc 自己的安装目录 `~/.local/bin`。都找得到时什么也不做，Mac 上不受影响。
+- **分工**：一台机器上有名为 `feishu-bridge` 的活终端（地址带机器名），说明它有自己的桥。裸名字在本机不会解析到远程终端，所以本机的 `start.sh` 碰不到它。`policy` 在模型里记下这些终端（`bridges`，不存盘，每份快照整个重算，之后跟着事件增减）：
+  - 这台机器上的 agent 不再提醒、不补发、不开话题。
+  - 它的桥出现时（`created` 事件，或任何一份快照），这台机器上还没结束的话题从状态里删掉；发过首条的，给出一个 `handover` 动作：最新卡片收起，写“已由 <机器> 上的桥接管”，话题首卡也写上这句。不另发消息，因为一台机器会一次交出很多话题。已结束的话题留着，照常过期清理。
+  - 桥的终端结束（`finished`）时给出 `takeback` 动作，执行器等 30 秒再办：那时这台机器还没有桥，就给它上面卡住或出错、还没提醒过的 agent 补发提醒。等一等是因为桥只是被 `start.sh` 换掉时，新的几秒内就起来了；机器在关机时，agent 也跟着结束了，不该涌出一批提醒。
+  - 快照只看它自己：断开的机器不在快照里，它的桥也就不记了。实测机器的连接恢复后 hc 一定补发一份带它终端的快照（`missed`），桥会重新被认出来。反过来如果记着不放，机器重启后桥没起来，这台机器就两边都没人管。
+  - 只认终端在不在，不知道桥是不是真的在工作：远程的桥反复崩溃重启时终端还在，这台机器两边都不提醒。
+  - 从本桥的群里往这样的机器开 agent 或重开，照常经窗口启动，但不登记话题，回复“<机器> 上有自己的桥，它的提醒会发在那边的群里。”
+- **`start.sh --on <机器>`**：在本机执行 `hc exec --on <机器> --timeout 300 -- sh -c <脚本>`。脚本在那台机器上：没有仓库就 `git clone`（地址取本仓库的 `origin`，目录默认 `~/feishu-bridge-herdr`），`git pull --ff-only`，然后执行那边的 `start.sh --name <机器>`。启动前有四道检查，过不了就停下，什么都不启动：pull 失败；那边的 `start.sh` 太旧、不认机器名（它会当成本机启动，并用默认应用）；没有 lark-cli 或没有 `herdr-bridge` profile；这个 profile 没有登录的用户（桥读不到我的 open_id）。后两道只是提前把话说清楚：桥自己在这两种情况下也会拒绝启动。`--on` 不能和 `--name` 同用，选项的值不能为空（`--on ""` 不会悄悄变成在本机启动）。本机的桥不受影响。
+- **不做**：不把 Mac 的状态搬过去，两个群里的话题各管各的；远程开的 agent 不进窗口的 space；机器重启后不自动拉起；远程的桥不管 Mac 本机的 agent（它够不到）。
+
 ## 需要在飞书开放平台做的一次性配置
 
 针对 lark-cli 用的应用（`lark-cli auth status` 里的 `appId`）：
@@ -250,6 +275,12 @@
 - **单测**（`node --test`）：
   - `hc-events`：快照、status、created（带 `argv` 和 `created_ms`）、finished、removed、missed（带或不带快照）、heartbeat、`seq`，以及非法行。
   - `policy`：每一种状态变化该不该发；同一个 `status_ms` 不重复发；快照对账（收起过时卡片、结束已结束的话题、补发 blocked/error、不补发 done）；`seq` 不大于快照的事件被丢掉；清理结束超过 7 天的话题；窗口没及时应答的启动，只认同一台机器、同一目录、argv 结尾相同、启动之后建的新终端，等满 10 分钟就忘掉。
+  - `policy`（分工）：有自己的桥的机器不提醒、不补发；桥出现时交出话题；桥结束后给出 `takeback`，接回时只补发卡住和出错的、不重复已发的，桥只是被换掉时什么都不补；快照不记断开机器的桥。
+  - `lark`、`here`：指定 profile 时每种调用都带上它；有 `herdr-bridge` profile 就用它；有机器名的桥永远用它；有机器名时的群名、地址和目录写法。
+  - `herdr`（没有窗口）：`hc run` 的参数；启动脚本真跑一遍，确认参数原样传到、经过登录 shell。
+  - `run-sh`：PATH 里缺程序时从用户的 shell 补上；不缺时不动 PATH、不启动 shell。
+  - `start`：`--name`、拒绝不合法的名字；`--on` 用真实的 `start.sh` 和 git 对着一台假机器跑：clone、更新、三道检查各自拦得住。
+  - `bridge`：用假的 hc 和 lark-cli 把入口真跑起来，确认 profile 和群名接到了每一个调用上；有机器名却没有自己的 profile 时以 78 退出，一路事件都没听。
   - `log`：按大小轮转，只留一份旧文件。
   - `projects`、`commands`、`herdr`：项目配置校验；命令解析与各种拒绝；space.new 的参数、`~` 解析和远程 home 缓存；窗口没及时应答或超时的报错带上怎么认出那个终端。
   - `actions`：非本人的操作被忽略；旧卡片被拒绝；终端已结束被拒绝；按钮翻译成 `hc keys`（包括 4、↑、↓）；blocked 时文字带 `--force`；只有卡片上的操作带 `card` 标记。

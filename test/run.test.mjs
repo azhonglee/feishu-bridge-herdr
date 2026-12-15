@@ -23,3 +23,10 @@ test("run stops a program that runs past its timeout", async () => {
   assert.notEqual(r.code, 0);
   assert.match(r.stderr, /timed out after 100 ms/);
 });
+
+// lib/herdr.mjs tells a computer with no Herdr window by this.
+test("a program that is not installed is reported as code -1 with spawn <program> ENOENT", async () => {
+  const r = await run("herdr-app-that-is-not-installed", ["do", "x"]);
+  assert.equal(r.code, -1);
+  assert.match(r.stderr, /spawn herdr-app-that-is-not-installed ENOENT/);
+});

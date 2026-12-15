@@ -3,6 +3,7 @@
 # Keeps the Feishu bridge running: restarts it 5 seconds after it exits.
 # Exit code 78 means a configuration problem; restarting would not help.
 DIR=$(cd "$(dirname "$0")" && pwd)
+. "$DIR/user-path.sh"
 while true; do
   node "$DIR/bridge.mjs"
   code=$?

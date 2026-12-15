@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { ENDED_TTL_MS, LATE_LAUNCH_MS, applyEvent, createModel, launchTitle, pruneTopics, taskHead, topicTitle } from "../lib/policy.mjs";
+import { ENDED_TTL_MS, LATE_LAUNCH_MS, applyEvent, bridgeOf, createModel, launchTitle, pruneTopics, takeBack, taskHead, topicTitle } from "../lib/policy.mjs";
 
 const fresh = () => createModel({ version: 1, chat_id: "oc_chat", terminals: {}, handled_message_ids: [] });
 const st = (address, state, msg = "", statusMs = 1, kind = null) => ({
@@ -395,4 +395,145 @@ test("a snapshot adopts a late launch's terminal too", () => {
   const t = term("devbox/t2p", "working", 1, { cwd: "/home/me/ma", fgCwd: null, argv: created("x").argv, createdMs: SINCE + 500 });
   assert.deepEqual(applyEvent(m, snap([t]), SINCE + 1000), [{ type: "adopt", address: "devbox/t2p", launch }]);
   assert.deepEqual(m.launches, []);
+});
+
+// A machine that runs a bridge of its own: a live terminal named feishu-bridge there (start.sh).
+const ownBridge = (address) => term(address, null, 1, { name: "feishu-bridge" });
+
+test("agents on a machine with a bridge of its own get no reminder from this one", () => {
+  const m = fresh();
+  const actions = applyEvent(m, snap([ownBridge("box/t9"), term("box/t1", "blocked", 7), term("t2", "blocked", 8), term("other/t3", "error", 9)]));
+  assert.deepEqual(actions.map((a) => [a.type, a.address]), [["notify", "t2"], ["notify", "other/t3"]]);
+  assert.deepEqual(applyEvent(m, st("box/t1", "error", "boom", 10), 0), []);
+  assert.deepEqual(Object.keys(m.persisted.terminals).sort(), ["other/t3", "t2"]);
+});
+
+test("this computer's own bridge terminal does not take its agents away", () => {
+  const m = fresh();
+  const actions = applyEvent(m, snap([ownBridge("t9"), term("t1", "blocked", 7)]));
+  assert.deepEqual(actions.map((a) => [a.type, a.address]), [["notify", "t1"]]);
+});
+
+test("when a machine's own bridge starts, its open topics are handed over and forgotten here", () => {
+  const m = fresh();
+  const open = topic({ latest_card: card("om_c", "blocked", "继续吗？", 5) });
+  Object.assign(m.persisted.terminals, { "box/t1": open, "box/t2": topic({ ended: true, ended_at: 1 }), t3: topic(), "other/t4": topic() });
+  applyEvent(m, snap([term("box/t1", "blocked", 5), term("t3", "working"), term("other/t4", "working")]));
+  const actions = applyEvent(m, created("box/t9", { name: "feishu-bridge" }));
+  assert.deepEqual(actions, [{ type: "handover", address: "box/t1", machine: "box", topic: open }]);
+  assert.deepEqual(Object.keys(m.persisted.terminals).sort(), ["box/t2", "other/t4", "t3"]);
+  assert.deepEqual(applyEvent(m, st("box/t1", "error", "boom", 9)), []);
+});
+
+test("a topic that was never posted is forgotten without a word when its machine's bridge starts", () => {
+  const m = fresh();
+  m.persisted.terminals["box/t1"] = topic({ root_message_id: null });
+  assert.deepEqual(applyEvent(m, created("box/t9", { name: "feishu-bridge" })), []);
+  assert.deepEqual(m.persisted.terminals, {});
+});
+
+test("a bridge that was already running takes its machine's topics at this bridge's first snapshot", () => {
+  const m = fresh();
+  const open = topic({ latest_card: card("om_c", "blocked", "继续吗？", 5) });
+  m.persisted.terminals["box/t1"] = open;
+  const actions = applyEvent(m, snap([ownBridge("box/t9"), term("box/t1", "error", 8)]));
+  assert.deepEqual(actions, [{ type: "handover", address: "box/t1", machine: "box", topic: open }]);
+  assert.deepEqual(m.persisted.terminals, {});
+});
+
+test("another terminal starting on a machine does not hand its topics over", () => {
+  const m = fresh();
+  m.persisted.terminals["box/t1"] = topic();
+  assert.deepEqual(applyEvent(m, created("box/t9", { name: "web" })).filter((a) => a.type === "handover"), []);
+  assert.equal(applyEvent(m, st("box/t1", "blocked", "继续吗？", 9)).length, 1);
+});
+
+test("once the machine's bridge has ended, this bridge looks after its agents again, and is told to take the machine back", () => {
+  const m = fresh();
+  applyEvent(m, snap([ownBridge("box/t9"), term("box/t1", "working")]));
+  assert.deepEqual(applyEvent(m, { kind: "ended", address: "box/t9" }), [{ type: "takeback", machine: "box" }]);
+  const actions = applyEvent(m, st("box/t1", "blocked", "继续吗？", 9));
+  assert.deepEqual(actions.map((a) => [a.type, a.address]), [["notify", "box/t1"]]);
+});
+
+test("another terminal ending on the machine takes nothing back", () => {
+  const m = fresh();
+  applyEvent(m, snap([ownBridge("box/t9"), term("box/t1", "working")]));
+  assert.deepEqual(applyEvent(m, { kind: "ended", address: "box/t1" }), []);
+  assert.equal(bridgeOf(m, "box/t2"), "box");
+});
+
+test("taking a machine back reminds of its agents that are blocked or in error, and of no others", () => {
+  const m = fresh();
+  applyEvent(m, snap([
+    ownBridge("box/t9"), term("box/t1", "blocked", 7), term("box/t2", "error", 8), term("box/t3", "done", 9), term("box/t4", "working"),
+    term("other/t5", "working"),
+  ]));
+  applyEvent(m, { kind: "ended", address: "box/t9" });
+  m.live.get("other/t5").status.state = "blocked";
+  const actions = takeBack(m, "box");
+  assert.deepEqual(actions.map((a) => [a.type, a.address, a.statusMs]), [["notify", "box/t1", 7], ["notify", "box/t2", 8]]);
+  assert.deepEqual(Object.keys(m.persisted.terminals).sort(), ["box/t1", "box/t2"]);
+});
+
+test("taking a machine back does not repeat a reminder sent while waiting", () => {
+  const m = fresh();
+  applyEvent(m, snap([ownBridge("box/t9"), term("box/t1", "working")]));
+  applyEvent(m, { kind: "ended", address: "box/t9" });
+  assert.equal(applyEvent(m, st("box/t1", "blocked", "继续吗？", 9)).length, 1);
+  assert.deepEqual(takeBack(m, "box"), []);
+});
+
+test("nothing is taken back when the machine's bridge was only replaced", () => {
+  const m = fresh();
+  applyEvent(m, snap([ownBridge("box/t9"), term("box/t1", "blocked", 7)]));
+  applyEvent(m, { kind: "ended", address: "box/t9" });
+  applyEvent(m, created("box/t10", { name: "feishu-bridge" }));
+  assert.deepEqual(takeBack(m, "box"), []);
+  assert.deepEqual(m.persisted.terminals, {});
+});
+
+test("a topic opened while a machine's bridge was being replaced is handed to the new bridge", () => {
+  const m = fresh();
+  applyEvent(m, snap([ownBridge("box/t9"), term("box/t1", "working")]));
+  applyEvent(m, { kind: "ended", address: "box/t9" });
+  applyEvent(m, st("box/t1", "blocked", "继续吗？", 9));
+  m.persisted.terminals["box/t1"].root_message_id = "om_root";
+  const actions = applyEvent(m, created("box/t10", { name: "feishu-bridge" }));
+  assert.deepEqual(actions.map((a) => [a.type, a.address, a.machine]), [["handover", "box/t1", "box"]]);
+  assert.deepEqual(m.persisted.terminals, {});
+});
+
+// A machine whose line dropped is missing from snapshots until it is back, and hc then sends a fresh
+// snapshot with its terminals. Its bridge is not kept in mind meanwhile: one that never came back
+// (the machine was restarted) would leave the machine's agents with no reminders from either bridge.
+test("a snapshot without the machine forgets its bridge", () => {
+  const m = fresh();
+  applyEvent(m, snap([ownBridge("box/t9"), term("box/t1", "working")], 1));
+  applyEvent(m, snap([term("t2", "working")], 2));
+  assert.equal(bridgeOf(m, "box/t1"), null);
+  assert.equal(applyEvent(m, st("box/t1", "blocked", "继续吗？", 9)).length, 1);
+});
+
+test("the snapshot sent when the machine is back brings its bridge again, with no reminder for its agents", () => {
+  const m = fresh();
+  applyEvent(m, snap([ownBridge("box/t9"), term("box/t1", "working")], 1));
+  applyEvent(m, snap([term("t2", "working")], 2));
+  assert.deepEqual(applyEvent(m, snap([ownBridge("box/t9"), term("box/t1", "blocked", 9), term("t2", "working")], 3)), []);
+  assert.equal(bridgeOf(m, "box/t1"), "box");
+});
+
+test("a snapshot that shows the machine without its bridge gives its agents back to this one", () => {
+  const m = fresh();
+  applyEvent(m, snap([ownBridge("box/t9"), term("box/t1", "working")], 1));
+  const actions = applyEvent(m, snap([term("box/t1", "blocked", 9)], 2));
+  assert.deepEqual(actions.map((a) => [a.type, a.address]), [["notify", "box/t1"]]);
+});
+
+test("bridgeOf names the machine whose own bridge has a terminal, and nothing for this bridge's terminals", () => {
+  const m = fresh();
+  applyEvent(m, snap([ownBridge("box/t9"), ownBridge("t8")]));
+  assert.equal(bridgeOf(m, "box/t1"), "box");
+  assert.equal(bridgeOf(m, "other/t1"), null);
+  assert.equal(bridgeOf(m, "t1"), null);
 });
